@@ -1,0 +1,2 @@
+"NSHealthShareUsageDescription" = "Allow this app to use HealthKit to save jump-rope workout duration and estimated active energy to Apple Health. This app does not read existing health data.";
+"NSHealthUpdateUsageDescription" = "Save completed jump-rope workouts, duration, estimated active energy, and jump count to Apple Health.";

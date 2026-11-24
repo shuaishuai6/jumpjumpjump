@@ -1,0 +1,2 @@
+"NSHealthShareUsageDescription" = "允许本应用通过 HealthKit 将跳绳训练时长和估算活动能量写入 Apple 健康。本应用不会读取已有健康数据。";
+"NSHealthUpdateUsageDescription" = "用于将已完成的跳绳训练时长、估算活动能量和跳数保存到 Apple 健康。";
