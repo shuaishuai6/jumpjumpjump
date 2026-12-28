@@ -22,6 +22,8 @@ class FakeRecordingSession extends ValueNotifier<RecordingSessionState>
   var recordingStarted = false;
   var switchedCamera = false;
   var countingEnabled = false;
+  Completer<void>? stopCompleter;
+  Object? stopError;
   final backgroundMusicDuckStates = <bool>[];
 
   @override
@@ -60,6 +62,9 @@ class FakeRecordingSession extends ValueNotifier<RecordingSessionState>
   @override
   Future<void> stop() async {
     stopped = true;
+    await stopCompleter?.future;
+    final error = stopError;
+    if (error != null) throw error;
     value = value.copyWith(
       status: RecordingStatus.finished,
       videoPath: '/tmp/jump-session.mov',
@@ -67,7 +72,17 @@ class FakeRecordingSession extends ValueNotifier<RecordingSessionState>
   }
 
   @override
-  Widget buildPreview() => const ColoredBox(color: Colors.black);
+  Widget buildPreview({bool showPoseOverlay = true}) => Stack(
+    fit: StackFit.expand,
+    children: [
+      const ColoredBox(color: Colors.black),
+      PoseOverlayLayer(
+        show: showPoseOverlay,
+        poseOverlay: PoseOverlayData(landmarks: const {}),
+        mirrorX: false,
+      ),
+    ],
+  );
 
   @override
   Future<void> switchCamera() async {
@@ -118,7 +133,8 @@ class DelayedSwitchRecordingSession extends ValueNotifier<RecordingSessionState>
   Future<void> stop() async {}
 
   @override
-  Widget buildPreview() => const ColoredBox(color: Colors.black);
+  Widget buildPreview({bool showPoseOverlay = true}) =>
+      const ColoredBox(color: Colors.black);
 
   @override
   Future<void> switchCamera() async {
@@ -849,7 +865,7 @@ void main() {
     expect(session.initialized, isTrue);
     expect(find.textContaining('18'), findsOneWidget);
     expect(find.textContaining('136'), findsOneWidget);
-    expect(find.text('姿态稳定'), findsOneWidget);
+    expect(find.text('姿态稳定'), findsNothing);
 
     final holdGesture = await tester.startGesture(
       tester.getCenter(find.byIcon(Icons.stop_rounded)),
@@ -1592,7 +1608,11 @@ void main() {
     expect(previewRect.height, greaterThan(720));
     expect(previewRect.bottom, equals(844));
     expect(dashboardRect.top, greaterThan(620));
-    expect(dashboardRect.bottom, greaterThan(800));
+    expect(dashboardRect.bottom, equals(818));
+    expect(
+      tester.getRect(find.text('长按结束')).bottom,
+      lessThanOrEqualTo(844 - 34),
+    );
     expect(find.byIcon(Icons.flash_off_rounded), findsNothing);
 
     await tester.tap(find.byKey(const Key('camera-switch-button')));
@@ -1624,6 +1644,51 @@ void main() {
     await tester.pump();
   });
 
+  testWidgets('pose outline toggle hides and restores only the overlay', (
+    tester,
+  ) async {
+    SharedPreferences.setMockInitialValues({});
+    final session = FakeRecordingSession();
+    await tester.pumpWidget(
+      MaterialApp(home: RecordingPage(recordingSession: session)),
+    );
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pump();
+
+    final camera = find.byKey(const Key('camera-switch-button'));
+    final toggle = find.byKey(const Key('pose-overlay-toggle'));
+    expect(find.byKey(const Key('pose-overlay-paint')), findsOneWidget);
+    expect(find.byTooltip('隐藏人体描线'), findsOneWidget);
+    expect(find.byIcon(Icons.accessibility_new_rounded), findsOneWidget);
+    expect(tester.getSize(toggle), tester.getSize(camera));
+    expect(
+      tester.getRect(toggle).left,
+      greaterThan(tester.getRect(camera).right),
+    );
+    expect(find.textContaining('18'), findsOneWidget);
+
+    await tester.tap(toggle);
+    await tester.pump();
+    expect(find.byKey(const Key('pose-overlay-paint')), findsNothing);
+    expect(find.byTooltip('显示人体描线'), findsOneWidget);
+    expect(find.byIcon(Icons.accessibility_new_rounded), findsOneWidget);
+    final preferences = await SharedPreferences.getInstance();
+    expect(preferences.getBool('recording_show_pose_overlay'), isFalse);
+    expect(session.value.jumpState.totalJumps, 18);
+    expect(session.countingEnabled, isTrue);
+
+    await tester.tap(camera);
+    await tester.pump();
+    expect(session.switchedCamera, isTrue);
+    expect(find.byKey(const Key('pose-overlay-paint')), findsNothing);
+
+    await tester.tap(toggle);
+    await tester.pump();
+    expect(find.byKey(const Key('pose-overlay-paint')), findsOneWidget);
+    expect(find.byTooltip('隐藏人体描线'), findsOneWidget);
+    expect(session.value.jumpState.totalJumps, 18);
+  });
+
   testWidgets('recording back shows confirmation dialog', (tester) async {
     final session = FakeRecordingSession();
 
@@ -1638,6 +1703,10 @@ void main() {
 
     expect(find.text('退出跳绳'), findsOneWidget);
     expect(find.text('确定要退出当前录制吗？'), findsOneWidget);
+
+    await tester.tapAt(const Offset(8, 8));
+    await tester.pumpAndSettle();
+    expect(find.text('退出跳绳'), findsOneWidget);
 
     await tester.tap(find.text('取消'));
     await tester.pumpAndSettle();
@@ -1662,6 +1731,52 @@ void main() {
     await tester.tap(find.text('退出'));
     await tester.pumpAndSettle();
 
+    expect(session.stopped, isTrue);
+    expect(find.text('正在跳绳'), findsNothing);
+    expect(find.text('退出跳绳'), findsNothing);
+  });
+
+  testWidgets('recording exit leaves while session cleanup is pending', (
+    tester,
+  ) async {
+    final session = FakeRecordingSession()..stopCompleter = Completer<void>();
+
+    await tester.pumpWidget(
+      MaterialApp(home: RecordingPage(recordingSession: session)),
+    );
+    await tester.pump(const Duration(seconds: 3));
+    await tester.pump();
+
+    await tester.tap(find.byIcon(Icons.chevron_left_rounded));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('退出'));
+    await tester.pumpAndSettle();
+
+    expect(session.stopped, isTrue);
+    expect(find.text('退出跳绳'), findsNothing);
+    expect(find.text('正在跳绳'), findsNothing);
+
+    session.stopCompleter!.complete();
+    await tester.pump();
+  });
+
+  testWidgets('recording exit leaves page when camera cleanup fails', (
+    tester,
+  ) async {
+    final session = FakeRecordingSession()..stopError = StateError('camera');
+
+    await tester.pumpWidget(
+      MaterialApp(home: RecordingPage(recordingSession: session)),
+    );
+    await tester.pump(const Duration(seconds: 3));
+    await tester.pump();
+
+    await tester.tap(find.byIcon(Icons.chevron_left_rounded));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('退出'));
+    await tester.pumpAndSettle();
+
+    expect(session.stopped, isTrue);
     expect(find.text('正在跳绳'), findsNothing);
     expect(find.text('退出跳绳'), findsNothing);
   });

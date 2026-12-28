@@ -1,5 +1,7 @@
 # Uncomment this line to define a global platform for your project
-platform :ios, '15.5'
+minimum_ios_deployment_target = '15.5'
+platform :ios, minimum_ios_deployment_target
+require 'shellwords'
 
 # CocoaPods analytics sends network stats synchronously affecting flutter build latency.
 ENV['COCOAPODS_DISABLE_STATS'] = 'true'
@@ -40,6 +42,20 @@ post_install do |installer|
   installer.pods_project.targets.each do |target|
     flutter_additional_ios_build_settings(target)
 
+    target.build_configurations.each do |build_configuration|
+      if ['Pods-Runner', 'Pods-RunnerTests'].include?(target.name)
+        build_configuration.build_settings['EXCLUDED_ARCHS[sdk=iphonesimulator*]'] = 'i386'
+      end
+
+      deployment_target =
+        build_configuration.build_settings['IPHONEOS_DEPLOYMENT_TARGET']
+      next unless deployment_target&.match?(/\A\d+(?:\.\d+)*\z/)
+      next if Gem::Version.new(deployment_target) >= Gem::Version.new(minimum_ios_deployment_target)
+
+      build_configuration.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] =
+        minimum_ios_deployment_target
+    end
+
     # umeng_common_sdk 1.3.1 ships both the Objective-C implementation and a
     # Swift stub with the same class name. Keep the Objective-C implementation
     # used by the plugin and exclude the duplicate Swift source from the pod.
@@ -50,6 +66,42 @@ post_install do |installer|
       next unless file_ref&.path&.end_with?('UmengCommonSdkPlugin.swift')
 
       target.source_build_phase.remove_build_file(build_file)
+    end
+  end
+
+  # Google ML Kit's arm64 binaries are built for iOS devices, not arm64
+  # simulators. The local ML Kit plugin fork uses Apple Vision on simulators,
+  # so omit only ML Kit's binary frameworks from simulator linker flags.
+  simulator_unsupported_mlkit_frameworks = %w[
+    MLImage
+    MLKitCommon
+    MLKitPoseDetection
+    MLKitPoseDetectionAccurate
+    MLKitPoseDetectionCommon
+    MLKitVision
+    MLKitXenoCommon
+  ]
+  %w[Pods-Runner Pods-RunnerTests].each do |aggregate_target_name|
+    Dir.glob(File.join(installer.sandbox.root, 'Target Support Files', aggregate_target_name, "#{aggregate_target_name}.*.xcconfig")).each do |xcconfig_path|
+      contents = File.read(xcconfig_path)
+      other_ldflags = contents[/^OTHER_LDFLAGS = (.*)$/, 1]
+      next unless other_ldflags
+
+      tokens = Shellwords.split(other_ldflags)
+      simulator_tokens = []
+      index = 0
+      while index < tokens.length
+        if tokens[index] == '-framework' && simulator_unsupported_mlkit_frameworks.include?(tokens[index + 1])
+          index += 2
+          next
+        end
+        simulator_tokens << tokens[index] unless tokens[index] == '$(inherited)'
+        index += 1
+      end
+      next if simulator_tokens.empty?
+
+      contents << "\nOTHER_LDFLAGS[sdk=iphonesimulator*] = #{simulator_tokens.join(' ')}\n"
+      File.write(xcconfig_path, contents)
     end
   end
 end

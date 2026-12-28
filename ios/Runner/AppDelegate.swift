@@ -7,30 +7,39 @@ import UIKit
 import UserNotifications
 
 @main
-@objc class AppDelegate: FlutterAppDelegate {
+@objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
   override func application(
     _ application: UIApplication,
     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
   ) -> Bool {
     UNUserNotificationCenter.current().delegate =
       self as? UNUserNotificationCenterDelegate
-    GeneratedPluginRegistrant.register(with: self)
+    return super.application(application, didFinishLaunchingWithOptions: launchOptions)
+  }
 
-    guard let controller = window?.rootViewController as? FlutterViewController else {
-      return super.application(application, didFinishLaunchingWithOptions: launchOptions)
-    }
+  func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
+    GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
+    configureNativeChannels(with: engineBridge.applicationRegistrar.messenger())
 
+    let registrar = engineBridge.pluginRegistry.registrar(forPlugin: "DuoOrientationHinge")
+    DuoHingeStatusStream.shared.register(
+      with: engineBridge.applicationRegistrar.messenger()
+    )
+    DuoHingeStatusStream.shared.attach(to: registrar?.viewController?.view)
+  }
+
+  private func configureNativeChannels(with messenger: FlutterBinaryMessenger) {
     let motionChannel = FlutterMethodChannel(
       name: "jumping_rhythm/motion",
-      binaryMessenger: controller.binaryMessenger
+      binaryMessenger: messenger
     )
     let membershipChannel = FlutterMethodChannel(
       name: "jumping_rhythm/membership",
-      binaryMessenger: controller.binaryMessenger
+      binaryMessenger: messenger
     )
     let healthChannel = FlutterMethodChannel(
       name: "jumping_rhythm/health",
-      binaryMessenger: controller.binaryMessenger
+      binaryMessenger: messenger
     )
     let healthStore = HKHealthStore()
     healthChannel.setMethodCallHandler { call, result in
@@ -233,7 +242,7 @@ import UserNotifications
         await MainActor.run { result(productIds) }
       }
     }
-    PromotionalOfferSigner.register(with: controller.binaryMessenger)
+    PromotionalOfferSigner.register(with: messenger)
     let motionManager = CMMotionManager()
     // Allow about 9.1 degrees of normal handheld attitude drift before
     // invalidating a jump candidate. Only sustained, strong motion is shown
@@ -250,6 +259,10 @@ import UserNotifications
     var lastWarningAt: Date?
     var lastMotionLogAt: Date?
     var consecutiveWarningSamples = 0
+    var lastAttitudeShift = 0.0
+    var lastRotationMagnitude = 0.0
+    var lastAccelerationMagnitude = 0.0
+    var lastGuardReason = "none"
 
     func angleDistance(_ lhs: Double, _ rhs: Double) -> Double {
       let fullTurn = Double.pi * 2
@@ -292,6 +305,7 @@ import UserNotifications
             )
             if attitudeShift >= attitudeShiftThreshold {
               motionGuardUntil = now.addingTimeInterval(motionGuardRecoveryInterval)
+              lastGuardReason = "attitude"
             }
           }
 
@@ -306,10 +320,14 @@ import UserNotifications
             if consecutiveWarningSamples >= requiredWarningSamples {
               lastWarningAt = now
               motionGuardUntil = now.addingTimeInterval(motionGuardRecoveryInterval)
+              lastGuardReason = "sustained_motion"
             }
           } else {
             consecutiveWarningSamples = 0
           }
+          lastAttitudeShift = attitudeShift
+          lastRotationMagnitude = rotationMagnitude
+          lastAccelerationMagnitude = accelerationMagnitude
 #if DEBUG
           if lastMotionLogAt == nil || now.timeIntervalSince(lastMotionLogAt!) >= 0.5 {
             lastMotionLogAt = now
@@ -344,11 +362,21 @@ import UserNotifications
         lastWarningAt = nil
         lastMotionLogAt = nil
         consecutiveWarningSamples = 0
+        lastAttitudeShift = 0
+        lastRotationMagnitude = 0
+        lastAccelerationMagnitude = 0
+        lastGuardReason = "none"
         result(nil)
       case "getMotionState":
         let now = Date()
         result([
+          "thermalState": ProcessInfo.processInfo.thermalState.rawValue,
           "guarded": motionGuardUntil.map { now <= $0 } ?? false,
+          "attitudeShift": lastAttitudeShift,
+          "rotationMagnitude": lastRotationMagnitude,
+          "accelerationMagnitude": lastAccelerationMagnitude,
+          "warningSamples": consecutiveWarningSamples,
+          "guardReason": lastGuardReason,
           "warning": lastWarningAt.map {
             now.timeIntervalSince($0) <= warningRecoveryInterval
           } ?? false,
@@ -364,8 +392,130 @@ import UserNotifications
         result(FlutterMethodNotImplemented)
       }
     }
+  }
+}
 
-    return super.application(application, didFinishLaunchingWithOptions: launchOptions)
+private final class DuoHingeStatusStream: NSObject, FlutterStreamHandler {
+  static let shared = DuoHingeStatusStream()
+
+  private var eventSink: FlutterEventSink?
+  private var currentStatus = "unavailable"
+  private weak var attachedView: UIView?
+  private var hingeInteraction: UIInteraction?
+
+  func register(with messenger: FlutterBinaryMessenger) {
+    let channel = FlutterEventChannel(
+      name: "jumping_rhythm/duo_hinge_status",
+      binaryMessenger: messenger
+    )
+    channel.setStreamHandler(self)
+  }
+
+  func attach(to view: UIView?) {
+    guard let view else {
+      publish("unavailable")
+      return
+    }
+    guard #available(iOS 27.1, *) else {
+      publish("unavailable")
+      return
+    }
+    if attachedView === view, hingeInteraction != nil { return }
+
+    if let hingeInteraction {
+      attachedView?.removeInteraction(hingeInteraction)
+    }
+    attachedView = view
+    let interaction = UIHingeInteraction { [weak self] _, update in
+      guard let hinge = update.hinge else {
+        self?.publish("unavailable")
+        return
+      }
+      switch hinge.status {
+      case .fullyOpen:
+        self?.publish("fullyOpen")
+      case .partiallyOpen:
+        self?.publish("partiallyOpen")
+      case .closed:
+        self?.publish("closed")
+      case .unknown:
+        self?.publish("unavailable")
+      @unknown default:
+        self?.publish("unavailable")
+      }
+    }
+    hingeInteraction = interaction
+    view.addInteraction(interaction)
+  }
+
+  func onListen(
+    withArguments arguments: Any?,
+    eventSink events: @escaping FlutterEventSink
+  ) -> FlutterError? {
+    eventSink = events
+    if attachedView?.window == nil {
+      if !attachToActiveFlutterView() {
+        retryAttachToActiveFlutterView()
+      }
+    }
+    events(currentStatus)
+    return nil
+  }
+
+  func onCancel(withArguments arguments: Any?) -> FlutterError? {
+    eventSink = nil
+    return nil
+  }
+
+  private func publish(_ status: String) {
+#if DEBUG
+    NSLog("[DuoHinge] status=%@", status)
+#endif
+    currentStatus = status
+    eventSink?(status)
+  }
+
+  private func attachToActiveFlutterView() -> Bool {
+    guard #available(iOS 27.1, *) else {
+      publish("unavailable")
+      return true
+    }
+
+    let windows = UIApplication.shared.connectedScenes
+      .compactMap { $0 as? UIWindowScene }
+      .flatMap(\.windows)
+    let keyWindow = windows.first(where: \.isKeyWindow)
+    let viewController = keyWindow?.rootViewController
+      ?? windows.compactMap(\.rootViewController).first(where: { $0 is FlutterViewController })
+
+    guard let view = viewController?.viewIfLoaded else {
+#if DEBUG
+      NSLog("[DuoHinge] no active Flutter view found while starting stream")
+#endif
+      return false
+    }
+
+#if DEBUG
+    NSLog(
+      "[DuoHinge] attaching active view=%@ safeArea=%@ bounds=%@",
+      String(describing: type(of: view)),
+      NSStringFromUIEdgeInsets(view.safeAreaInsets),
+      NSStringFromCGRect(view.bounds)
+    )
+#endif
+    attach(to: view)
+    return true
+  }
+
+  private func retryAttachToActiveFlutterView() {
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+      guard let self, self.eventSink != nil, self.attachedView?.window == nil else {
+        return
+      }
+      if !self.attachToActiveFlutterView() {
+        self.retryAttachToActiveFlutterView()
+      }
+    }
   }
 }
 

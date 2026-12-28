@@ -4,6 +4,1071 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:jumping_rhythm/jump_counter.dart';
 
 void main() {
+  test('observed foot cycles retain rhythm briefly after a confirmed jump', () {
+    final counter = JumpCounter(requireFullBodyForCounting: true);
+    var ms = 0;
+    void frame(double left, double right, double torsoLift) {
+      counter.update(
+        JumpPoseSample(
+          timestamp: Duration(milliseconds: ms),
+          centerY: 0.50 - torsoLift,
+          confidence: 0.95,
+          bodySpan: 0.36,
+          visibleLandmarkCount: 12,
+          bodyCenterX: 0.5,
+          bodyWidth: 0.12,
+          leftFootY: left,
+          rightFootY: right,
+          leftAnkleY: left - 0.01,
+          rightAnkleY: right - 0.01,
+          leftKneeY: 0.52 - (0.63 - left) * 0.5,
+          rightKneeY: 0.52 - (0.62 - right) * 0.5,
+          headY: 0.24 - torsoLift,
+          shoulderY: 0.30 - torsoLift,
+          hipY: 0.42 - torsoLift,
+          kneeY: 0.52 - torsoLift,
+        ),
+      );
+      ms += 80;
+    }
+
+    for (var i = 0; i < 10; i++) {
+      frame(0.63, 0.62, 0);
+    }
+    frame(0.61, 0.60, 0.02);
+    frame(0.61, 0.60, 0.02);
+    frame(0.63, 0.62, 0);
+    frame(0.63, 0.62, 0);
+    expect(counter.state.totalJumps, greaterThanOrEqualTo(1));
+    final seeded = counter.state.totalJumps;
+    for (var i = 0; i < 4; i++) {
+      frame(0.63, 0.59, 0);
+      frame(0.63, 0.58, 0);
+      frame(0.63, 0.59, 0);
+      frame(0.63, 0.62, 0);
+      frame(0.63, 0.62, 0);
+    }
+    expect(counter.state.totalJumps, greaterThanOrEqualTo(seeded + 1));
+    final beforeSustained = counter.state.totalJumps;
+    for (var i = 0; i < 12; i++) {
+      frame(0.63, 0.59, 0.006);
+      frame(0.63, 0.58, 0.006);
+      frame(0.63, 0.59, 0.006);
+      frame(0.63, 0.62, 0);
+      frame(0.63, 0.62, 0);
+    }
+    expect(counter.state.totalJumps, greaterThan(beforeSustained + 4));
+    for (var i = 0; i < 30; i++) {
+      frame(0.63, 0.62, 0);
+    }
+    final afterStop = counter.state.totalJumps;
+    for (var i = 0; i < 6; i++) {
+      frame(0.63, 0.59, 0);
+      frame(0.63, 0.58, 0);
+      frame(0.63, 0.59, 0);
+      frame(0.63, 0.62, 0);
+      frame(0.63, 0.62, 0);
+    }
+    expect(counter.state.totalJumps, afterStop);
+  });
+  test('repeated stationary single-foot lifts without a jump do not count', () {
+    final counter = JumpCounter(requireFullBodyForCounting: true);
+    var ms = 0;
+    void frame(double right) {
+      counter.update(
+        JumpPoseSample(
+          timestamp: Duration(milliseconds: ms),
+          centerY: 0.50,
+          confidence: 0.95,
+          bodySpan: 0.36,
+          visibleLandmarkCount: 12,
+          bodyCenterX: 0.5,
+          bodyWidth: 0.12,
+          leftFootY: 0.63,
+          rightFootY: right,
+          leftAnkleY: 0.62,
+          rightAnkleY: right - 0.01,
+          leftKneeY: 0.52,
+          rightKneeY: 0.52 - (0.62 - right) * 0.5,
+          headY: 0.24,
+          shoulderY: 0.30,
+          hipY: 0.42,
+          kneeY: 0.52,
+        ),
+      );
+      ms += 80;
+    }
+
+    for (var i = 0; i < 10; i++) {
+      frame(0.62);
+    }
+    for (var i = 0; i < 8; i++) {
+      frame(0.62);
+      frame(0.59);
+      frame(0.58);
+      frame(0.59);
+      frame(0.62);
+    }
+    expect(counter.state.totalJumps, 0);
+  });
+  test('upper body movement with stationary feet does not count', () {
+    final counter = JumpCounter(requireFullBodyForCounting: true);
+    var ms = 0;
+    void frame(double lift) {
+      counter.update(
+        JumpPoseSample(
+          timestamp: Duration(milliseconds: ms),
+          centerY: 0.52 - lift,
+          confidence: 0.95,
+          bodySpan: 0.36,
+          visibleLandmarkCount: 12,
+          bodyCenterX: 0.5,
+          bodyWidth: 0.12,
+          leftFootY: 0.63,
+          rightFootY: 0.62,
+          headY: 0.24 - lift,
+          shoulderY: 0.30 - lift,
+          hipY: 0.42 - lift,
+          kneeY: 0.52,
+        ),
+      );
+      ms += 80;
+    }
+
+    for (var i = 0; i < 10; i++) {
+      frame(0);
+    }
+    for (var i = 0; i < 3; i++) {
+      frame(0.012);
+      frame(0.024);
+      frame(0.024);
+      frame(0.012);
+      frame(0);
+      frame(0);
+    }
+    expect(counter.state.totalJumps, 0);
+  });
+  test(
+    'brief double contact preserves alternating support without counting',
+    () {
+      final counter = JumpCounter(requireFullBodyForCounting: true);
+      var ms = 0;
+      void frame(double left, double right, double lift) {
+        counter.update(
+          JumpPoseSample(
+            timestamp: Duration(milliseconds: ms),
+            centerY: 0.50 - lift,
+            confidence: 0.95,
+            bodySpan: 0.36,
+            visibleLandmarkCount: 12,
+            bodyCenterX: 0.5,
+            bodyWidth: 0.12,
+            leftFootY: left,
+            rightFootY: right,
+            leftAnkleY: left - 0.01,
+            rightAnkleY: right - 0.01,
+            leftKneeY: 0.52 - (0.63 - left) * 0.5,
+            rightKneeY: 0.52 - (0.62 - right) * 0.5,
+            headY: 0.24 - lift,
+            shoulderY: 0.30 - lift,
+            hipY: 0.42 - lift,
+            kneeY: 0.52 - lift,
+          ),
+        );
+        ms += 80;
+      }
+
+      for (var i = 0; i < 10; i++) {
+        frame(0.63, 0.62, 0);
+      }
+      frame(0.63, 0.61, 0);
+      frame(0.63, 0.62, 0);
+      expect(counter.state.totalJumps, 0);
+      expect(counter.alternatingDiagnostics, contains('support=1'));
+      expect(
+        counter.alternatingDiagnostics,
+        contains('waiting_double_contact'),
+      );
+    },
+  );
+
+  test('recovers a locked direct-switch rhythm without airborne frames', () {
+    final counter = JumpCounter(requireFullBodyForCounting: true);
+    var ms = 0;
+    void frame(double left, double right, double lift, {double offset = 0}) {
+      counter.update(
+        JumpPoseSample(
+          timestamp: Duration(milliseconds: ms),
+          centerY: 0.50 - lift,
+          confidence: 0.95,
+          bodySpan: 0.36,
+          visibleLandmarkCount: 12,
+          bodyCenterX: 0.5,
+          bodyWidth: 0.12,
+          lowerBodyOffset: offset,
+          leftFootY: left,
+          rightFootY: right,
+          leftAnkleY: left - 0.01,
+          rightAnkleY: right - 0.01,
+          leftKneeY: 0.52 - (0.63 - left) * 0.5,
+          rightKneeY: 0.52 - (0.62 - right) * 0.5,
+          headY: 0.24 - lift,
+          shoulderY: 0.30 - lift,
+          hipY: 0.42 - lift,
+          kneeY: 0.52 - lift,
+        ),
+      );
+      ms += 40;
+    }
+
+    for (var i = 0; i < 10; i++) {
+      frame(0.63, 0.62, 0);
+    }
+    for (var i = 0; i < 6; i++) {
+      frame(
+        i.isEven ? 0.63 : 0.617,
+        i.isEven ? 0.607 : 0.62,
+        0,
+        offset: i.isEven ? 0.4 : -0.4,
+      );
+    }
+    expect(counter.alternatingDiagnostics, contains('walking=true'));
+    var recovered = false;
+    for (var i = 0; i < 6; i++) {
+      final left = i.isEven ? 0.63 : 0.617;
+      final right = i.isEven ? 0.607 : 0.62;
+      for (var j = 0; j < 4; j++) {
+        frame(left, right, 0);
+      }
+      frame(i.isEven ? 0.617 : 0.63, i.isEven ? 0.62 : 0.607, 0.008);
+      recovered |= counter.alternatingDiagnostics.contains(
+        'lockRecovered:true',
+      );
+    }
+    expect(recovered, isTrue, reason: counter.alternatingDiagnostics);
+  });
+
+  test('walking lock expires rather than extending on the same stance', () {
+    final counter = JumpCounter();
+    var ms = 0;
+    void frame(double left, double right) {
+      counter.update(
+        JumpPoseSample(
+          timestamp: Duration(milliseconds: ms),
+          centerY: 0.55,
+          confidence: 0.92,
+          bodySpan: 0.55,
+          leftFootY: left,
+          rightFootY: right,
+        ),
+      );
+      ms += 80;
+    }
+
+    for (var i = 0; i < 8; i++) {
+      frame(0.82, 0.82);
+    }
+    for (var i = 0; i < 6; i++) {
+      frame(i.isEven ? 0.82 : 0.70, i.isEven ? 0.70 : 0.82);
+    }
+    expect(counter.state.activity, JumpActivity.walking);
+    for (var i = 0; i < 25; i++) {
+      frame(0.70, 0.82);
+    }
+    expect(counter.alternatingDiagnostics, contains('walking=false'));
+    expect(counter.state.totalJumps, 0);
+  });
+
+  test('recovers from walking lock after observed alternating hops', () {
+    final counter = JumpCounter(requireFullBodyForCounting: true);
+    var ms = 0;
+    void frame(double left, double right, double lift, {double offset = 0}) {
+      counter.update(
+        JumpPoseSample(
+          timestamp: Duration(milliseconds: ms),
+          centerY: 0.50 - lift,
+          confidence: 0.95,
+          bodySpan: 0.55,
+          visibleLandmarkCount: 12,
+          bodyCenterX: 0.5,
+          bodyWidth: 0.30,
+          lowerBodyOffset: offset,
+          leftFootY: left,
+          rightFootY: right,
+          leftAnkleY: left - 0.02,
+          rightAnkleY: right - 0.02,
+          leftKneeY: 0.63 - (0.82 - left) * 0.5,
+          rightKneeY: 0.63 - (0.82 - right) * 0.5,
+          headY: 0.20 - lift,
+          shoulderY: 0.30 - lift,
+          hipY: 0.43 - lift,
+          kneeY: 0.63 - lift,
+          handsVisible: true,
+        ),
+      );
+      ms += 80;
+    }
+
+    for (var i = 0; i < 10; i++) {
+      frame(0.82, 0.82, 0);
+    }
+    for (var i = 0; i < 6; i++) {
+      frame(
+        i.isEven ? 0.82 : 0.76,
+        i.isEven ? 0.76 : 0.82,
+        0,
+        offset: i.isEven ? 0.4 : -0.4,
+      );
+    }
+    expect(counter.alternatingDiagnostics, contains('walking=true'));
+    for (var i = 0; i < 6; i++) {
+      final leftSupport = i.isEven;
+      frame(leftSupport ? 0.82 : 0.76, leftSupport ? 0.76 : 0.82, 0);
+      frame(0.79, 0.75, 0.010);
+      frame(0.79, 0.75, 0.010);
+      frame(leftSupport ? 0.76 : 0.82, leftSupport ? 0.82 : 0.76, 0);
+    }
+    expect(
+      counter.state.totalJumps,
+      greaterThanOrEqualTo(2),
+      reason: counter.alternatingDiagnostics,
+    );
+  });
+
+  test(
+    'counts alternating support-foot hops without counting a step twice',
+    () {
+      final counter = JumpCounter(requireFullBodyForCounting: true);
+      var ms = 0;
+      void frame(double left, double right, double lift) {
+        counter.update(
+          JumpPoseSample(
+            timestamp: Duration(milliseconds: ms),
+            centerY: 0.50 - lift,
+            confidence: 0.95,
+            bodySpan: 0.55,
+            visibleLandmarkCount: 12,
+            bodyCenterX: 0.5,
+            bodyWidth: 0.30,
+            leftFootY: left,
+            rightFootY: right,
+            leftAnkleY: left - 0.02,
+            rightAnkleY: right - 0.02,
+            leftKneeY: 0.63 - (0.82 - left) * 0.5,
+            rightKneeY: 0.63 - (0.82 - right) * 0.5,
+            headY: 0.20 - lift,
+            shoulderY: 0.30 - lift,
+            hipY: 0.43 - lift,
+            kneeY: 0.63 - lift,
+            handsVisible: true,
+          ),
+        );
+        ms += 80;
+      }
+
+      for (var i = 0; i < 10; i++) {
+        frame(0.82, 0.82, 0);
+      }
+      for (var i = 0; i < 4; i++) {
+        final leftSupport = i.isEven;
+        frame(leftSupport ? 0.82 : 0.76, leftSupport ? 0.76 : 0.82, 0);
+        frame(0.79, 0.75, 0.010);
+        frame(0.79, 0.75, 0.010);
+        frame(leftSupport ? 0.76 : 0.82, leftSupport ? 0.82 : 0.76, 0);
+        // Each left or right hop is one repetition, not one per pair.
+        expect(counter.state.totalJumps, i + 1);
+      }
+      expect(counter.state.totalJumps, 4);
+    },
+  );
+
+  test('does not count alternating feet without torso lift', () {
+    final counter = JumpCounter(requireFullBodyForCounting: true);
+    var ms = 0;
+    void frame(double left, double right) {
+      counter.update(
+        JumpPoseSample(
+          timestamp: Duration(milliseconds: ms),
+          centerY: 0.50,
+          confidence: 0.95,
+          bodySpan: 0.55,
+          visibleLandmarkCount: 12,
+          bodyCenterX: 0.5,
+          bodyWidth: 0.30,
+          leftFootY: left,
+          rightFootY: right,
+          headY: 0.20,
+          shoulderY: 0.30,
+          hipY: 0.43,
+          kneeY: 0.63,
+          handsVisible: true,
+        ),
+      );
+      ms += 80;
+    }
+
+    for (var i = 0; i < 10; i++) {
+      frame(0.82, 0.82);
+    }
+    for (var i = 0; i < 8; i++) {
+      frame(i.isEven ? 0.82 : 0.76, i.isEven ? 0.76 : 0.82);
+      frame(0.79, 0.76);
+    }
+    expect(counter.state.totalJumps, 0);
+  });
+
+  test('alternating trace records rejected landing and low leg evidence', () {
+    final counter = JumpCounter(requireFullBodyForCounting: true);
+    var ms = 0;
+    void frame(double left, double right, double torso, {double? ankle}) {
+      counter.update(
+        JumpPoseSample(
+          timestamp: Duration(milliseconds: ms),
+          centerY: 0.50 - torso,
+          confidence: 0.95,
+          bodySpan: 0.55,
+          visibleLandmarkCount: 12,
+          bodyCenterX: 0.5,
+          bodyWidth: 0.3,
+          leftFootY: left,
+          rightFootY: right,
+          leftAnkleY: ankle ?? left - 0.02,
+          rightAnkleY: right - 0.02,
+          leftKneeY: 0.63 - torso,
+          rightKneeY: 0.63 - torso,
+          headY: 0.20 - torso,
+          shoulderY: 0.30 - torso,
+          hipY: 0.43 - torso,
+          kneeY: 0.63 - torso,
+        ),
+      );
+      ms += 80;
+    }
+
+    for (var i = 0; i < 10; i++) {
+      frame(0.82, 0.82, 0);
+    }
+    frame(0.82, 0.76, 0);
+    frame(0.79, 0.75, 0.01, ankle: 0.79);
+    frame(0.79, 0.75, 0.01, ankle: 0.79);
+    frame(0.76, 0.82, 0, ankle: 0.80);
+    expect(counter.state.totalJumps, 0);
+    expect(counter.alternatingDiagnostics, contains('no_leg_relative_lift'));
+  });
+
+  test('alternating candidate is discarded after long missing pose gap', () {
+    final counter = JumpCounter(requireFullBodyForCounting: true);
+    var ms = 0;
+    void frame(double? left, double? right, double lift) {
+      counter.update(
+        JumpPoseSample(
+          timestamp: Duration(milliseconds: ms),
+          centerY: 0.50 - lift,
+          confidence: 0.95,
+          bodySpan: 0.55,
+          visibleLandmarkCount: 12,
+          bodyCenterX: 0.5,
+          bodyWidth: 0.3,
+          leftFootY: left,
+          rightFootY: right,
+          headY: 0.20 - lift,
+          shoulderY: 0.30 - lift,
+          hipY: 0.43 - lift,
+          kneeY: 0.63 - lift,
+        ),
+      );
+      ms += 80;
+    }
+
+    for (var i = 0; i < 10; i++) {
+      frame(0.82, 0.82, 0);
+    }
+    frame(0.82, 0.76, 0);
+    frame(0.79, 0.75, 0.01);
+    frame(null, null, 0.01);
+    frame(null, null, 0.01);
+    frame(null, null, 0.01);
+    frame(0.76, 0.82, 0);
+    expect(counter.state.totalJumps, 0);
+  });
+
+  test(
+    'switches between alternating and two-foot jumps without duplicate counts',
+    () {
+      final counter = JumpCounter(requireFullBodyForCounting: true);
+      var ms = 0;
+      void frame(double left, double right, double lift) {
+        counter.update(
+          JumpPoseSample(
+            timestamp: Duration(milliseconds: ms),
+            centerY: 0.50 - lift,
+            confidence: 0.95,
+            bodySpan: 0.55,
+            visibleLandmarkCount: 12,
+            bodyCenterX: 0.5,
+            bodyWidth: 0.3,
+            leftFootY: left,
+            rightFootY: right,
+            leftAnkleY: left - 0.02,
+            rightAnkleY: right - 0.02,
+            leftKneeY: 0.63 - (0.82 - left) * 0.5,
+            rightKneeY: 0.63 - (0.82 - right) * 0.5,
+            headY: 0.20 - lift,
+            shoulderY: 0.30 - lift,
+            hipY: 0.43 - lift,
+            kneeY: 0.63 - lift,
+          ),
+        );
+        ms += 80;
+      }
+
+      for (var i = 0; i < 10; i++) {
+        frame(0.82, 0.82, 0);
+      }
+      frame(0.82, 0.76, 0);
+      frame(0.79, 0.75, 0.010);
+      frame(0.79, 0.75, 0.010);
+      frame(0.76, 0.82, 0);
+      expect(counter.state.totalJumps, 1);
+      for (var i = 0; i < 8; i++) {
+        frame(0.82, 0.82, 0);
+      }
+      for (var i = 0; i < 3; i++) {
+        frame(0.78, 0.78, 0.03);
+      }
+      for (var i = 0; i < 4; i++) {
+        frame(0.82, 0.82, 0);
+      }
+      expect(counter.state.totalJumps, 2);
+    },
+  );
+
+  test(
+    'recognizes a small direct support switch with joint and torso evidence',
+    () {
+      final counter = JumpCounter(requireFullBodyForCounting: true);
+      var ms = 0;
+      void frame(double left, double right, double torso) {
+        counter.update(
+          JumpPoseSample(
+            timestamp: Duration(milliseconds: ms),
+            centerY: 0.52 - torso,
+            confidence: 0.95,
+            bodySpan: 0.36,
+            visibleLandmarkCount: 12,
+            bodyCenterX: 0.5,
+            bodyWidth: 0.12,
+            leftFootY: left,
+            rightFootY: right,
+            leftAnkleY: left - 0.01,
+            rightAnkleY: right - 0.01,
+            leftKneeY: 0.52 - (0.63 - left) * 0.5,
+            rightKneeY: 0.52 - (0.62 - right) * 0.5,
+            headY: 0.24 - torso,
+            shoulderY: 0.30 - torso,
+            hipY: 0.42 - torso,
+            kneeY: 0.52 - torso,
+          ),
+        );
+        ms += 80;
+      }
+
+      for (var i = 0; i < 10; i++) {
+        frame(0.63, 0.62, 0);
+      }
+      frame(0.63, 0.61, 0);
+      frame(0.63, 0.61, 0);
+      frame(0.617, 0.62, 0.008);
+      expect(counter.state.totalJumps, 1);
+      expect(counter.alternatingDiagnostics, contains('direct:true'));
+    },
+  );
+
+  test('rejects direct alternating steps without vertical torso motion', () {
+    final counter = JumpCounter(requireFullBodyForCounting: true);
+    var ms = 0;
+    void frame(double left, double right) {
+      counter.update(
+        JumpPoseSample(
+          timestamp: Duration(milliseconds: ms),
+          centerY: 0.52,
+          confidence: 0.95,
+          bodySpan: 0.36,
+          visibleLandmarkCount: 12,
+          bodyCenterX: 0.5,
+          bodyWidth: 0.12,
+          leftFootY: left,
+          rightFootY: right,
+          leftAnkleY: left - 0.01,
+          rightAnkleY: right - 0.01,
+          leftKneeY: 0.52 - (0.63 - left) * 0.5,
+          rightKneeY: 0.52 - (0.62 - right) * 0.5,
+          headY: 0.24,
+          shoulderY: 0.30,
+          hipY: 0.42,
+          kneeY: 0.52,
+        ),
+      );
+      ms += 80;
+    }
+
+    for (var i = 0; i < 10; i++) {
+      frame(0.63, 0.62);
+    }
+    for (var i = 0; i < 12; i++) {
+      frame(0.63, 0.61);
+      frame(0.617, 0.62);
+    }
+    expect(counter.state.totalJumps, 0);
+  });
+
+  test('counts a coordinated short hop below the normal torso threshold', () {
+    final counter = JumpCounter(requireFullBodyForCounting: true);
+    var ms = 0;
+    void frame(double lift) {
+      counter.update(
+        JumpPoseSample(
+          timestamp: Duration(milliseconds: ms),
+          centerY: 0.52 - lift,
+          confidence: 0.95,
+          bodySpan: 0.36,
+          visibleLandmarkCount: 12,
+          bodyCenterX: 0.5,
+          bodyWidth: 0.12,
+          leftFootY: 0.63 - lift,
+          rightFootY: 0.62 - lift,
+          leftAnkleY: 0.62 - lift,
+          rightAnkleY: 0.61 - lift,
+          leftKneeY: 0.52 - lift,
+          rightKneeY: 0.52 - lift,
+          headY: 0.24 - lift,
+          shoulderY: 0.30 - lift,
+          hipY: 0.42 - lift,
+          kneeY: 0.52 - lift,
+        ),
+      );
+      ms += 80;
+    }
+
+    for (var i = 0; i < 10; i++) {
+      frame(0);
+    }
+    frame(0.0035);
+    frame(0.007);
+    frame(0.007);
+    frame(0.003);
+    frame(0);
+    frame(0);
+    expect(counter.state.totalJumps, 1);
+  });
+
+  test(
+    'diagnoses calibration, frame validity and camera reset independently',
+    () {
+      final counter = JumpCounter(requireFullBodyForCounting: true);
+      var ms = 0;
+      JumpPoseSample frame() => JumpPoseSample(
+        timestamp: Duration(milliseconds: ms),
+        centerY: 0.5,
+        confidence: 0.95,
+        bodySpan: 0.55,
+        visibleLandmarkCount: 12,
+        leftFootY: 0.82,
+        rightFootY: 0.82,
+        headY: 0.20,
+        shoulderY: 0.30,
+        hipY: 0.43,
+        kneeY: 0.63,
+      );
+      var sample = frame();
+      counter.update(sample);
+      var line = counter.decisionDiagnostics(sample, sample.timestamp);
+      expect(line, contains('refEval=true'));
+      expect(line, contains('groundDecision=collecting'));
+      expect(line, contains('groundFrames=1/8'));
+      for (var i = 0; i < 8; i++) {
+        ms += 80;
+        sample = frame();
+        counter.update(sample);
+      }
+      line = counter.decisionDiagnostics(sample, sample.timestamp);
+      expect(line, contains('groundCalibrations=1'));
+      expect(line, contains('ground=0.820/0.820'));
+      counter.invalidatePose();
+      line = counter.decisionDiagnostics(null, Duration(milliseconds: ms));
+      expect(line, contains('refEval=false'));
+      expect(line, contains('refDecision=invalid_pose'));
+      expect(line, contains('altEval=false'));
+      counter.setExternalCameraShaking(true);
+      line = counter.decisionDiagnostics(null, Duration(milliseconds: ms));
+      expect(line, contains('groundReset=camera_guard'));
+      expect(line, contains('groundResetSeq=1'));
+      expect(line, contains('ground=-/-'));
+    },
+  );
+
+  test('calibrates foot baseline during continuous coordinated movement', () {
+    final counter = JumpCounter(requireFullBodyForCounting: true);
+    var sawMotionCalibration = false;
+    for (var i = 0; i < 32; i++) {
+      final lift = i.isEven ? 0.0 : 0.025;
+      final sample = JumpPoseSample(
+        timestamp: Duration(milliseconds: i * 40),
+        centerY: 0.5 - lift,
+        confidence: 0.95,
+        bodySpan: 0.55,
+        visibleLandmarkCount: 12,
+        leftFootY: 0.82 - lift,
+        rightFootY: 0.82 - lift,
+        headY: 0.20 - lift,
+        shoulderY: 0.30 - lift,
+        hipY: 0.43 - lift,
+        kneeY: 0.63 - lift,
+      );
+      counter.update(sample);
+      final trace = counter.decisionDiagnostics(sample, sample.timestamp);
+      sawMotionCalibration |= trace.contains(
+        'groundDecision=calibrated_motion_window',
+      );
+    }
+    expect(sawMotionCalibration, isTrue);
+  });
+
+  test(
+    'recovers a sustained smaller reference shift without counting a jump',
+    () {
+      final counter = JumpCounter(requireFullBodyForCounting: true);
+      var recovered = false;
+      for (var i = 0; i < 24; i++) {
+        final shift = i < 8 ? 0.0 : (i.isEven ? 0.025 : 0.031);
+        final sample = JumpPoseSample(
+          timestamp: Duration(milliseconds: i * 80),
+          centerY: 0.50 + shift,
+          confidence: 0.95,
+          bodySpan: 0.35,
+          visibleLandmarkCount: 12,
+          leftFootY: 0.82 + shift,
+          rightFootY: 0.82 + shift,
+          headY: 0.20 + shift,
+          shoulderY: 0.30 + shift,
+          hipY: 0.43 + shift,
+          kneeY: 0.63 + shift,
+        );
+        counter.update(sample);
+        recovered |= counter
+            .decisionDiagnostics(sample, sample.timestamp)
+            .contains('refDecision=参考姿态偏高，已恢复基线');
+      }
+      expect(recovered, isTrue);
+      expect(counter.state.totalJumps, 0);
+    },
+  );
+
+  test('motion ground baseline resists one badly tracked foot landmark', () {
+    final counter = JumpCounter(requireFullBodyForCounting: true);
+    for (var i = 0; i < 25; i++) {
+      final lift = i.isEven ? 0.0 : 0.025;
+      final sample = JumpPoseSample(
+        timestamp: Duration(milliseconds: i * 40),
+        centerY: 0.5 - lift,
+        confidence: 0.95,
+        bodySpan: 0.55,
+        visibleLandmarkCount: 12,
+        leftFootY: i == 12 ? 0.98 : 0.82 - lift,
+        rightFootY: 0.82 - lift,
+        headY: 0.20 - lift,
+        shoulderY: 0.30 - lift,
+        hipY: 0.43 - lift,
+        kneeY: 0.63 - lift,
+      );
+      counter.update(sample);
+    }
+    final trace = counter.decisionDiagnostics(
+      null,
+      const Duration(milliseconds: 960),
+    );
+    expect(trace, contains('groundCalibrations=1'));
+    expect(trace, contains('ground=0.820/0.820'));
+  });
+
+  test('a transient reference shift does not trigger sustained recovery', () {
+    final counter = JumpCounter(requireFullBodyForCounting: true);
+    var recovered = false;
+    for (var i = 0; i < 18; i++) {
+      final shift = i == 10 ? 0.028 : 0.0;
+      final sample = JumpPoseSample(
+        timestamp: Duration(milliseconds: i * 80),
+        centerY: 0.50 + shift,
+        confidence: 0.95,
+        bodySpan: 0.35,
+        visibleLandmarkCount: 12,
+        leftFootY: 0.82 + shift,
+        rightFootY: 0.82 + shift,
+        headY: 0.20 + shift,
+        shoulderY: 0.30 + shift,
+        hipY: 0.43 + shift,
+        kneeY: 0.63 + shift,
+      );
+      counter.update(sample);
+      recovered |= counter
+          .decisionDiagnostics(sample, sample.timestamp)
+          .contains('refDecision=参考姿态偏高，已恢复基线');
+    }
+    expect(recovered, isFalse);
+    expect(counter.state.totalJumps, 0);
+  });
+
+  test('rebases a stale foot floor during sustained alternating movement', () {
+    final counter = JumpCounter(requireFullBodyForCounting: true);
+    var ms = 0;
+    var rebased = false;
+    void frame(double left, double right) {
+      final sample = JumpPoseSample(
+        timestamp: Duration(milliseconds: ms),
+        centerY: 0.50,
+        confidence: 0.95,
+        bodySpan: 0.55,
+        visibleLandmarkCount: 12,
+        bodyCenterX: 0.5,
+        bodyWidth: 0.3,
+        leftFootY: left,
+        rightFootY: right,
+        headY: 0.20,
+        shoulderY: 0.30,
+        hipY: 0.43,
+        kneeY: 0.63,
+      );
+      counter.update(sample);
+      rebased |= counter
+          .decisionDiagnostics(sample, sample.timestamp)
+          .contains('groundDecision=rebased_stale_motion');
+      ms += 40;
+    }
+
+    for (var i = 0; i < 10; i++) {
+      frame(0.82, 0.82);
+    }
+    for (var i = 0; i < 38; i++) {
+      // An occasional foot frame approaches the old floor; the rest of the
+      // window still shows that both baselines have shifted.
+      frame(
+        i % 12 == 0 ? 0.805 : (i.isEven ? 0.70 : 0.68),
+        i.isEven ? 0.68 : 0.70,
+      );
+    }
+    expect(rebased, isTrue);
+    final line = counter.decisionDiagnostics(null, Duration(milliseconds: ms));
+    expect(line, contains('groundReset=stale_floor'));
+    expect(counter.state.totalJumps, 0);
+  });
+
+  test('does not rebase a stale floor from a raised motionless foot', () {
+    final counter = JumpCounter(requireFullBodyForCounting: true);
+    var ms = 0;
+    var rebased = false;
+    void frame(double left, double right) {
+      final sample = JumpPoseSample(
+        timestamp: Duration(milliseconds: ms),
+        centerY: 0.50,
+        confidence: 0.95,
+        bodySpan: 0.55,
+        visibleLandmarkCount: 12,
+        bodyCenterX: 0.5,
+        bodyWidth: 0.3,
+        leftFootY: left,
+        rightFootY: right,
+        headY: 0.20,
+        shoulderY: 0.30,
+        hipY: 0.43,
+        kneeY: 0.63,
+      );
+      counter.update(sample);
+      rebased |= counter
+          .decisionDiagnostics(sample, sample.timestamp)
+          .contains('groundDecision=rebased_stale_motion');
+      ms += 40;
+    }
+
+    for (var i = 0; i < 10; i++) {
+      frame(0.82, 0.82);
+    }
+    for (var i = 0; i < 38; i++) {
+      frame(0.68, i.isEven ? 0.68 : 0.70);
+    }
+    expect(rebased, isFalse);
+  });
+
+  test('counts each successive direct left and right hop', () {
+    final counter = JumpCounter(requireFullBodyForCounting: true);
+    var ms = 0;
+    void frame(double left, double right, double lift) {
+      counter.update(
+        JumpPoseSample(
+          timestamp: Duration(milliseconds: ms),
+          centerY: 0.50 - lift,
+          confidence: 0.95,
+          bodySpan: 0.36,
+          visibleLandmarkCount: 12,
+          bodyCenterX: 0.5,
+          bodyWidth: 0.12,
+          leftFootY: left,
+          rightFootY: right,
+          leftAnkleY: left - 0.01,
+          rightAnkleY: right - 0.01,
+          leftKneeY: 0.52 - (0.63 - left) * 0.5,
+          rightKneeY: 0.52 - (0.62 - right) * 0.5,
+          headY: 0.24 - lift,
+          shoulderY: 0.30 - lift,
+          hipY: 0.42 - lift,
+          kneeY: 0.52 - lift,
+        ),
+      );
+      ms += 80;
+    }
+
+    for (var i = 0; i < 10; i++) {
+      frame(0.63, 0.62, 0);
+    }
+    frame(0.63, 0.61, 0);
+    frame(0.63, 0.61, 0);
+    frame(0.617, 0.62, 0.008);
+    expect(counter.state.totalJumps, 1);
+    for (var i = 0; i < 3; i++) {
+      frame(0.617, 0.62, 0);
+    }
+    frame(0.63, 0.607, 0.008);
+    expect(counter.state.totalJumps, 2);
+    for (var i = 0; i < 3; i++) {
+      frame(0.63, 0.607, 0);
+    }
+    frame(0.617, 0.62, 0.008);
+    expect(counter.state.totalJumps, 3);
+    // Once hopping ends, ordinary steps with no torso bounce stay uncounted.
+    for (var i = 0; i < 16; i++) {
+      frame(i.isEven ? 0.63 : 0.617, i.isEven ? 0.607 : 0.62, 0);
+    }
+    expect(counter.state.totalJumps, 3);
+  });
+
+  test('counts consecutive opposite-foot hops 200ms apart', () {
+    final counter = JumpCounter(requireFullBodyForCounting: true);
+    var ms = 0;
+    void frame(double left, double right, double lift) {
+      counter.update(
+        JumpPoseSample(
+          timestamp: Duration(milliseconds: ms),
+          centerY: 0.50 - lift,
+          confidence: 0.95,
+          bodySpan: 0.36,
+          visibleLandmarkCount: 12,
+          bodyCenterX: 0.5,
+          bodyWidth: 0.12,
+          leftFootY: left,
+          rightFootY: right,
+          leftAnkleY: left - 0.01,
+          rightAnkleY: right - 0.01,
+          leftKneeY: 0.52 - (0.63 - left) * 0.5,
+          rightKneeY: 0.52 - (0.62 - right) * 0.5,
+          headY: 0.24 - lift,
+          shoulderY: 0.30 - lift,
+          hipY: 0.42 - lift,
+          kneeY: 0.52 - lift,
+        ),
+      );
+      ms += 50;
+    }
+
+    for (var i = 0; i < 10; i++) {
+      frame(0.63, 0.62, 0);
+    }
+    frame(0.63, 0.61, 0);
+    frame(0.63, 0.61, 0);
+    frame(0.617, 0.62, 0.008);
+    expect(counter.state.totalJumps, 1);
+    for (var i = 0; i < 3; i++) {
+      frame(0.617, 0.62, 0);
+    }
+    frame(0.63, 0.607, 0.008);
+    expect(counter.state.totalJumps, 2);
+  });
+
+  test(
+    'independent foot cycle generates a candidate when support path is waiting',
+    () {
+      final counter = JumpCounter(requireFullBodyForCounting: true);
+      var ms = 0;
+      void frame(double left, double right, double lift) {
+        final sample = JumpPoseSample(
+          timestamp: Duration(milliseconds: ms),
+          centerY: 0.5 - lift,
+          confidence: 0.95,
+          bodySpan: 0.36,
+          visibleLandmarkCount: 12,
+          bodyCenterX: 0.5,
+          bodyWidth: 0.12,
+          leftFootY: left,
+          rightFootY: right,
+          leftAnkleY: left - 0.01,
+          rightAnkleY: right - 0.01,
+          leftKneeY: 0.52 - (0.63 - left) * 0.5,
+          rightKneeY: 0.52 - (0.62 - right) * 0.5,
+          headY: 0.24 - lift,
+          shoulderY: 0.30 - lift,
+          hipY: 0.42 - lift,
+          kneeY: 0.52 - lift,
+        );
+        counter.update(sample);
+        ms += 80;
+      }
+
+      for (var i = 0; i < 10; i++) {
+        frame(0.63, 0.62, 0);
+      }
+      frame(0.617, 0.614, 0.008);
+      frame(0.616, 0.612, 0.009);
+      frame(0.63, 0.614, 0.004);
+      expect(counter.state.totalJumps, 1);
+      expect(counter.alternatingDiagnostics, contains('footCycles=counted/'));
+    },
+  );
+
+  test('independent foot swing without support lift does not count', () {
+    final counter = JumpCounter(requireFullBodyForCounting: true);
+    var ms = 0;
+    void frame(double left, double torso) {
+      counter.update(
+        JumpPoseSample(
+          timestamp: Duration(milliseconds: ms),
+          centerY: 0.5 - torso,
+          confidence: 0.95,
+          bodySpan: 0.36,
+          visibleLandmarkCount: 12,
+          bodyCenterX: 0.5,
+          bodyWidth: 0.12,
+          leftFootY: left,
+          rightFootY: 0.62,
+          leftAnkleY: left - 0.01,
+          rightAnkleY: 0.61,
+          leftKneeY: 0.52 - (0.63 - left) * 0.5,
+          rightKneeY: 0.52,
+          headY: 0.24 - torso,
+          shoulderY: 0.30 - torso,
+          hipY: 0.42 - torso,
+          kneeY: 0.52 - torso,
+        ),
+      );
+      ms += 80;
+    }
+
+    for (var i = 0; i < 10; i++) {
+      frame(0.63, 0);
+    }
+    frame(0.60, 0.008);
+    frame(0.60, 0.009);
+    frame(0.63, 0);
+    expect(counter.state.totalJumps, 0);
+  });
+
   test('counts complete jump cycles from stable vertical motion', () {
     final counter = JumpCounter();
     final positions = <double>[

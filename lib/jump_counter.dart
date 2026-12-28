@@ -1,5 +1,9 @@
 import 'dart:math' as math;
 
+import 'alternating_rhythm_guard.dart';
+import 'jump_event_arbiter.dart';
+import 'jump_pace_estimator.dart';
+
 class JumpPoseSample {
   const JumpPoseSample({
     required this.timestamp,
@@ -73,9 +77,72 @@ class JumpPoseSample {
   final double? rightAnkleX;
 }
 
+class _MotionGroundSample {
+  const _MotionGroundSample(this.timestamp, this.left, this.right);
+  final Duration timestamp;
+  final double left;
+  final double right;
+}
+
+class _FootEvidenceSample {
+  const _FootEvidenceSample(this.time, this.left, this.right);
+  final Duration time;
+  final double left;
+  final double right;
+}
+
 enum JumpActivity { unknown, jumpRope, walking, cameraShake }
 
 enum _ReferenceCyclePhase { collecting, ready, airborne, returning }
+
+enum _FootPhase { unknown, grounded, lifted }
+
+class _AlternatingFootState {
+  _FootPhase phase = _FootPhase.unknown;
+  double clearance = 0;
+  double? ankleHipBaseline;
+  double? kneeHipBaseline;
+  double ankleHipLift = 0;
+  double kneeHipLift = 0;
+
+  void reset() {
+    phase = _FootPhase.unknown;
+    clearance = 0;
+    ankleHipBaseline = null;
+    kneeHipBaseline = null;
+    ankleHipLift = 0;
+    kneeHipLift = 0;
+  }
+}
+
+/// Tracks one foot independently between a confirmed contact and return.
+class _IndependentFootCycle {
+  bool armed = false;
+  Duration? started;
+  Duration? lastFrame;
+  double? torsoBaseline;
+  double? ankleHipBaseline;
+  double? kneeHipBaseline;
+  double peakTorso = 0;
+  double peakRelative = 0;
+  double peakClearance = 0;
+  double peakOtherClearance = 0;
+  String decision = 'waiting_contact';
+
+  void reset() {
+    armed = false;
+    started = null;
+    lastFrame = null;
+    torsoBaseline = null;
+    ankleHipBaseline = null;
+    kneeHipBaseline = null;
+    peakTorso = 0;
+    peakRelative = 0;
+    peakClearance = 0;
+    peakOtherClearance = 0;
+    decision = 'waiting_contact';
+  }
+}
 
 class JumpCounterState {
   const JumpCounterState({
@@ -232,6 +299,46 @@ class JumpCounter {
   bool _externalGuardReset = false;
   bool _lastCameraGuardSoftened = false;
 
+  final _independentLeft = _IndependentFootCycle();
+  final _independentRight = _IndependentFootCycle();
+  final _alternatingLeft = _AlternatingFootState();
+  final _alternatingRight = _AlternatingFootState();
+  String _alternatingDecision = 'waiting';
+  String _alternatingLastEvent = '-';
+  String _lastCountSource = 'none';
+  final JumpEventArbiter _eventArbiter = JumpEventArbiter();
+  late final JumpPaceEstimator _paceEstimator = JumpPaceEstimator(
+    maxGap: maxJumpInterval,
+  );
+  String _lastEventDecision = 'none';
+  String _lastEventReason = 'none';
+  int _candidateSequence = 0;
+  String _lastCandidateDetails = '-';
+  final List<(int, String)> _candidateTrace = [];
+  int _footCycleSequence = 0;
+  String _lastLeftFootCycle = '-';
+  String _lastRightFootCycle = '-';
+  Duration? _observedFootAt;
+  Duration? _observedFootAnchorAt;
+  int _observedFootSide = 0;
+  int _observedFootCycles = 0;
+  Duration? _alternatingLastSampleAt;
+  Duration? _lastAlternatingLandingAt;
+  int _lastAlternatingLandingFoot = 0;
+  int _alternatingTransitions = 0;
+  int _consecutiveReferenceCounts = 0;
+  int _lockedAlternatingProof = 0;
+  int _lockedAlternatingFoot = 0;
+  Duration? _lockedAlternatingAt;
+  bool _lockedAlternatingSawAirborne = false;
+  double _alternatingPeakTorsoLift = 0;
+  int _alternatingSupport = 0;
+  Duration? _alternatingTakeoffAt;
+  Duration? _alternatingSupportAt;
+  bool _alternatingDirectSwitch = false;
+  double? _alternatingTorsoBaseline;
+  bool _alternatingBodyLift = false;
+
   double? _smoothedY;
   double? _previousY;
   double? _candidateApexY;
@@ -241,8 +348,13 @@ class JumpCounter {
   int _invalidPoseFrames = 0;
   final List<double> _groundLeftSamples = <double>[];
   final List<double> _groundRightSamples = <double>[];
+  final List<_MotionGroundSample> _motionGroundSamples =
+      <_MotionGroundSample>[];
+  final List<_MotionGroundSample> _staleGroundSamples = <_MotionGroundSample>[];
   final List<double> _recentLeftFootSamples = <double>[];
   final List<double> _recentRightFootSamples = <double>[];
+  final List<_FootEvidenceSample> _footEvidence = <_FootEvidenceSample>[];
+  double _lastFootEvidenceRange = 0;
   final List<double> _lowerBodyOffsetWindow = <double>[];
   final List<double> _bodySpanWindow = <double>[];
   final List<_BodyBoxSample> _bodyBoxWindow = <_BodyBoxSample>[];
@@ -334,6 +446,14 @@ class JumpCounter {
   double _lastReferenceTakeoffThreshold = 0.0;
   double _lastReferenceReturnTolerance = 0.0;
   String _lastDecision = '等待下肢数据';
+  String _referenceDecision = 'not_evaluated';
+  String _groundCalibrationDecision = 'not_started';
+  String _groundResetReason = 'initial';
+  int _groundResetSequence = 0;
+  int _groundMotionClearCount = 0;
+  int _groundCalibrationSequence = 0;
+  bool _referenceEvaluated = false;
+  bool _alternatingEvaluated = false;
 
   String diagnosticsFor(JumpPoseSample sample) {
     final head = _formatDiagnostic(sample.headY);
@@ -409,9 +529,105 @@ class JumpCounter {
         'guard=(drift:$isBodyDrifting walking:$_walkingLock '
         'camera:$_externalCameraShaking '
         'cameraMode:$cameraGuardMode) '
-        'interval=(countable:${_isValidInterval(sample.timestamp)} '
-        'paced:${_isPacedInterval(sample.timestamp)} ms:$intervalMs) '
+        'interval=(paced:${_isPacedInterval(sample.timestamp)} ms:$intervalMs) '
         'counting=$_countingEnabled decision=$_lastDecision';
+  }
+
+  /// Compact per-processed-frame trace; the outer logger is debug-only.
+  String get alternatingDiagnostics {
+    final at = _alternatingTakeoffAt?.inMilliseconds.toString() ?? '-';
+    return 'support=$_alternatingSupport takeoff=$at '
+        'left=${_alternatingLeft.phase.name}:${_formatDiagnostic(_alternatingLeft.clearance)} '
+        'right=${_alternatingRight.phase.name}:${_formatDiagnostic(_alternatingRight.clearance)} '
+        'ankleHip=${_formatDiagnostic(_alternatingLeft.ankleHipLift)}/${_formatDiagnostic(_alternatingRight.ankleHipLift)} '
+        'kneeHip=${_formatDiagnostic(_alternatingLeft.kneeHipLift)}/${_formatDiagnostic(_alternatingRight.kneeHipLift)} '
+        'torsoLift=${_formatDiagnostic(_alternatingPeakTorsoLift)} '
+        'transitions=$_alternatingTransitions lastFoot=$_lastAlternatingLandingFoot '
+        'footCycles=${_independentLeft.decision}/${_independentRight.decision} '
+        'walking=$_walkingLock proof=$_lockedAlternatingProof/$_lockedAlternatingSawAirborne rhythm=${_hasVerifiedAlternatingRhythm(_lastReliableFrameAt ?? Duration.zero)} refCounts=$_consecutiveReferenceCounts drift=$isBodyDrifting camera=$_externalCameraShaking '
+        'source=$_lastCountSource result=$_alternatingDecision event=$_alternatingLastEvent';
+  }
+
+  /// Changes only on diagnostic events, not on every motion frame.
+  String get traceEventKey =>
+      '$_groundResetSequence/$_groundCalibrationSequence/'
+      '$_walkingLock/$_externalCameraShaking/$isBodyDrifting/'
+      '$_countingEnabled/$_alternatingLastEvent/$_candidateSequence/$_footCycleSequence';
+
+  int get footCycleSequence => _footCycleSequence;
+  String get footCycleDiagnostics =>
+      'left=$_lastLeftFootCycle right=$_lastRightFootCycle';
+
+  int get candidateSequence => _candidateSequence;
+  String get candidateDiagnostics => _lastCandidateDetails;
+  List<(int, String)> candidateTraceSince(int sequence) =>
+      _candidateTrace.where((entry) => entry.$1 > sequence).toList();
+
+  /// Per-frame diagnostic snapshot. This does not affect the state machine.
+  String decisionDiagnostics(JumpPoseSample? sample, Duration timestamp) {
+    final baseline = _referenceCoreY;
+    final candidate = _referenceCoreHistory.isEmpty
+        ? null
+        : _percentile(_referenceCoreHistory, 0.75);
+    final rebaseDelta = sample == null
+        ? null
+        : math.max(0.04, sample.bodySpan * referenceRebaseDeltaRatio);
+    final diff = baseline == null || candidate == null
+        ? null
+        : candidate - baseline;
+    final softDelta = sample == null
+        ? null
+        : math.max(0.022, sample.bodySpan * 0.06);
+    final softVotes = baseline == null || softDelta == null
+        ? 0
+        : _referenceCoreHistory
+              .where((value) => value >= baseline + softDelta * 0.55)
+              .length;
+    final thresholdSamples = baseline == null || rebaseDelta == null
+        ? 0
+        : _referenceCoreHistory
+              .where((v) => v >= baseline + rebaseDelta * 0.55)
+              .length;
+    final noCountMs = _lastAcceptedJumpAt == null
+        ? -1
+        : (timestamp - _lastAcceptedJumpAt!).inMilliseconds;
+    final lockMs = _walkingLockUntil == null
+        ? -1
+        : (_walkingLockUntil! - timestamp).inMilliseconds;
+    return 'refEval=$_referenceEvaluated refDecision=$_referenceDecision '
+        'phase=${_referencePhase.name} ref=${_formatDiagnostic(baseline)} '
+        'core=${_formatDiagnostic(sample == null ? null : _referenceCoreYFor(sample))} '
+        'lift=${_formatDiagnostic(_lastReferenceLift)} '
+        'takeoff=${_formatDiagnostic(_lastReferenceTakeoffThreshold)} '
+        'peak=${_formatDiagnostic(_referencePeakLift)} '
+        'up=$_referenceUpStreak down=$_referenceDownStreak return=$_referenceReturnStreak '
+        'rebase=$_referenceNeedsStableRebase rebaseFrames=${_referenceBaselineSamples.length}/$referenceRebaseSampleCount '
+        'history=${_referenceCoreHistory.length} candidate=${_formatDiagnostic(candidate)} '
+        'rebaseDiff=${_formatDiagnostic(diff)} rebaseThreshold=${_formatDiagnostic(rebaseDelta)} '
+        'rebaseVotes=$thresholdSamples '
+        'softRebaseThreshold=${_formatDiagnostic(softDelta)} softRebaseVotes=$softVotes '
+        'softRebaseEligible=${!_externalCameraShaking && !isBodyDrifting && !_walkingLock && _referenceAirborneAt == null} '
+        'ground=${_formatDiagnostic(_groundLeftY)}/${_formatDiagnostic(_groundRightY)} '
+        'groundFrames=${_groundLeftSamples.length}/$groundCalibrationFrameCount '
+        'motionGroundFrames=${_motionGroundSamples.length} staleGroundFrames=${_staleGroundSamples.length} '
+        'groundDecision=$_groundCalibrationDecision groundReset=$_groundResetReason '
+        'groundResetSeq=$_groundResetSequence groundMotionClears=$_groundMotionClearCount '
+        'groundCalibrations=$_groundCalibrationSequence '
+        'hasParts=${sample != null && _hasMultiPartInputs(sample)} '
+        'poseBody=${sample != null && _looksLikeFullBody(sample)} '
+        'altEval=$_alternatingEvaluated altDecision=$_alternatingDecision '
+        'lock=$_walkingLock lockMs=$lockMs walkAlternations=$_walkingAlternations '
+        'offsetAlternations=$_offsetAlternations camera=$_externalCameraShaking '
+        'guardFrames=$_externalGuardFrames guardReset=$_externalGuardReset '
+        'drift=$isBodyDrifting invalidFrames=$_invalidPoseFrames '
+        'upGroups=$_lastMotionUpGroups downGroups=$_lastMotionDownGroups '
+        'activeGroups=$_lastMotionActiveGroupCount motion=${_formatDiagnostic(_lastMotionScore)} '
+        'counting=$_countingEnabled noCountMs=$noCountMs source=$_lastCountSource eventDecision=$_lastEventDecision candidate=$_lastCandidateDetails candidateSeq=$_candidateSequence';
+  }
+
+  void _setReferenceDecision(String decision) {
+    _referenceDecision = decision;
+    _lastDecision = decision;
   }
 
   String _formatDiagnostic(double? value) {
@@ -439,6 +655,7 @@ class JumpCounter {
         'up=$_referenceUpStreak down=$_referenceDownStreak '
         'return=$_referenceReturnStreak '
         'peak=${_formatDiagnostic(_referencePeakLift)} '
+        'footRange=${_formatDiagnostic(_lastFootEvidenceRange)} '
         'rebase=$_referenceNeedsStableRebase';
   }
 
@@ -464,6 +681,33 @@ class JumpCounter {
   }
 
   void reset() {
+    _paceEstimator.reset();
+    _eventArbiter.reset();
+    _lastEventDecision = 'reset';
+    _lastEventReason = 'reset';
+    _candidateSequence = 0;
+    _lastCandidateDetails = '-';
+    _candidateTrace.clear();
+    _footCycleSequence = 0;
+    _lastLeftFootCycle = '-';
+    _lastRightFootCycle = '-';
+    _resetObservedFootRhythm();
+    _groundResetReason = 'counter_reset';
+    _groundResetSequence = 0;
+    _groundMotionClearCount = 0;
+    _groundCalibrationSequence = 0;
+    _groundCalibrationDecision = 'not_started';
+    _referenceDecision = 'not_evaluated';
+    _referenceEvaluated = false;
+    _alternatingEvaluated = false;
+    _resetIndependentFootCycles();
+    _resetAlternatingCycle();
+    _lastAlternatingLandingAt = null;
+    _lastAlternatingLandingFoot = 0;
+    _alternatingTransitions = 0;
+    _consecutiveReferenceCounts = 0;
+    _resetLockedAlternatingProof();
+    _lastCountSource = 'none';
     state = const JumpCounterState.initial();
     _countingEnabled = true;
     _externalCameraShaking = false;
@@ -480,8 +724,11 @@ class JumpCounter {
     _invalidPoseFrames = 0;
     _groundLeftSamples.clear();
     _groundRightSamples.clear();
+    _motionGroundSamples.clear();
+    _staleGroundSamples.clear();
     _recentLeftFootSamples.clear();
     _recentRightFootSamples.clear();
+    _footEvidence.clear();
     _lowerBodyOffsetWindow.clear();
     _bodySpanWindow.clear();
     _bodyBoxWindow.clear();
@@ -562,7 +809,21 @@ class JumpCounter {
 
   void setCountingEnabled(bool enabled) {
     if (_countingEnabled == enabled) return;
+    _paceEstimator.reset();
+    state = state.copyWith(currentBpm: 0);
     _countingEnabled = enabled;
+    _resetObservedFootRhythm();
+    _eventArbiter.reset();
+    _lastEventDecision = enabled ? 'counting_enabled' : 'counting_disabled';
+    _groundResetReason = enabled ? 'counting_enabled' : 'counting_disabled';
+    _groundResetSequence++;
+    _groundCalibrationDecision = 'not_started';
+    _resetIndependentFootCycles();
+    _resetAlternatingCycle();
+    _lastAlternatingLandingAt = null;
+    _lastAlternatingLandingFoot = 0;
+    _alternatingTransitions = 0;
+    _consecutiveReferenceCounts = 0;
     _clearJumpCandidate();
     _smoothedY = null;
     _previousY = null;
@@ -573,8 +834,11 @@ class JumpCounter {
     _groundedFrameStreak = 0;
     _groundLeftSamples.clear();
     _groundRightSamples.clear();
+    _motionGroundSamples.clear();
+    _staleGroundSamples.clear();
     _recentLeftFootSamples.clear();
     _recentRightFootSamples.clear();
+    _footEvidence.clear();
     _groundLeftY = null;
     _groundRightY = null;
     _lastCompleteFeetAt = null;
@@ -679,12 +943,21 @@ class JumpCounter {
   /// Clears motion state when the pose stream loses the lower body. Keeping
   /// calibration intact lets detection resume without reinitializing the UI.
   void invalidatePose() {
+    _referenceEvaluated = false;
+    _alternatingEvaluated = false;
+    _referenceDecision = 'invalid_pose';
     _invalidPoseFrames++;
     _lastDecision = '姿态关键点暂时缺失';
     // Preserve a phase candidate through a short detector dropout. Motion
     // blur can hide a foot for a few frames; clearing on the first miss turns
     // that into a missed repetition.
     if (_invalidPoseFrames > 5) {
+      _footEvidence.clear();
+      _resetObservedFootRhythm();
+      _resetIndependentFootCycles();
+      _resetAlternatingCycle();
+      _motionGroundSamples.clear();
+      _staleGroundSamples.clear();
       _clearJumpCandidate();
       _airborneAt = null;
       _airborneFrameStreak = 0;
@@ -703,6 +976,9 @@ class JumpCounter {
   }
 
   JumpCounterState update(JumpPoseSample sample) {
+    _referenceEvaluated = false;
+    _alternatingEvaluated = false;
+    _referenceDecision = 'not_evaluated';
     if (sample.confidence < minConfidence ||
         sample.visibleLandmarkCount < minVisibleLandmarks ||
         sample.bodySpan < minBodySpan) {
@@ -755,6 +1031,12 @@ class JumpCounter {
         sample.timestamp >= _walkingLockUntil!) {
       _walkingLock = false;
       _walkingLockUntil = null;
+      // Do not carry the old walking suspicion into a new observation window.
+      // Otherwise the same unilateral posture immediately locks again.
+      _walkingAlternations = 0;
+      _previousUnilateralState = 0;
+      _offsetAlternations = 0;
+      _previousOffsetSign = 0;
     }
     _bodyBoxWindow.add(
       _BodyBoxSample(
@@ -784,6 +1066,7 @@ class JumpCounter {
           lastCompleteFeetAt != null &&
           sample.timestamp - lastCompleteFeetAt <= maxTransientPoseGap;
       if (withinTransientGap) {
+        _alternatingDecision = 'missing_foot_hold';
         _invalidPoseFrames++;
         _lastDecision = '短暂缺少双脚，保持跳跃候选';
         state = state.copyWith(
@@ -801,8 +1084,21 @@ class JumpCounter {
     if (sample.leftFootY != null && sample.rightFootY != null) {
       _invalidPoseFrames = 0;
       _lastCompleteFeetAt = sample.timestamp;
+      _footEvidence.add(
+        _FootEvidenceSample(
+          sample.timestamp,
+          sample.leftFootY!,
+          sample.rightFootY!,
+        ),
+      );
+      _footEvidence.removeWhere(
+        (point) =>
+            sample.timestamp - point.time > const Duration(milliseconds: 450),
+      );
     }
     if (bodyDrifting) {
+      _alternatingDecision = 'body_drift';
+      _resetAlternatingCycle();
       state = state.copyWith(
         isPoseReliable: true,
         isFullBodyVisible: fullBodyVisible,
@@ -815,6 +1111,11 @@ class JumpCounter {
     }
     final cameraMotionGuarded = _externalCameraShaking || _isCameraShaking();
     final referenceCycleActive = _usesReferenceCycle(sample);
+    _updateAlternatingCycle(sample, cameraMotionGuarded: cameraMotionGuarded);
+    _updateIndependentFootCycles(
+      sample,
+      cameraMotionGuarded: cameraMotionGuarded,
+    );
     _updateReferenceCycle(sample, cameraMotionGuarded: cameraMotionGuarded);
     if (sample.leftFootY != null && sample.rightFootY != null) {
       _updateGroundCycle(sample, suppressCounting: referenceCycleActive);
@@ -871,6 +1172,7 @@ class JumpCounter {
         sample.timestamp - lastJumpAt > pauseInterval &&
         state.currentStreak > 0) {
       _lastAcceptedJumpAt = null;
+      _paceEstimator.reset();
       state = state.copyWith(
         currentStreak: 0,
         interruptions: state.interruptions + 1,
@@ -895,14 +1197,19 @@ class JumpCounter {
       final apexAt = _candidateApexAt;
       if (apexY != null && apexAt != null) {
         final dropFromApex = y - apexY;
-        final validInterval = _isValidInterval(sample.timestamp);
         if (!requireFullBodyForCounting &&
             countingPoseValid &&
             dropFromApex >= minAmplitude &&
-            validInterval &&
             !_walkingLock) {
           if (!cameraShaking && !_isCameraJittering() && _countingEnabled) {
-            _acceptJump(sample.timestamp);
+            _submitJumpCandidate(
+              JumpEvent(
+                kind: JumpEventKind.body,
+                start: apexAt,
+                end: sample.timestamp,
+              ),
+              source: 'body',
+            );
           } else if (cameraShaking) {
             _lastDecision = '手机晃动，拒绝计数';
           } else if (!_countingEnabled) {
@@ -932,7 +1239,17 @@ class JumpCounter {
     _maxRightClearance = 0.0;
   }
 
-  void _resetAfterCameraMotion({bool clearBodyDrift = false}) {
+  void _resetAfterCameraMotion({
+    bool clearBodyDrift = false,
+    String reason = 'camera_guard',
+  }) {
+    _eventArbiter.reset();
+    _lastEventDecision = 'camera_reset';
+    _groundResetReason = reason;
+    _groundResetSequence++;
+    _groundCalibrationDecision = 'reset';
+    _resetIndependentFootCycles();
+    _resetAlternatingCycle();
     _clearJumpCandidate();
     _airborneAt = null;
     _resetJumpBodyLift();
@@ -940,8 +1257,12 @@ class JumpCounter {
     _previousY = null;
     _groundLeftSamples.clear();
     _groundRightSamples.clear();
+    _motionGroundSamples.clear();
+    _staleGroundSamples.clear();
     _recentLeftFootSamples.clear();
     _recentRightFootSamples.clear();
+    _footEvidence.clear();
+    _resetObservedFootRhythm();
     _groundLeftY = null;
     _groundRightY = null;
     _groundedHeadY = null;
@@ -1008,12 +1329,87 @@ class JumpCounter {
     }
   }
 
+  bool _hasVerifiedAlternatingRhythm(Duration timestamp) {
+    return hasAlternatingRhythmEvidence(
+      now: timestamp,
+      lastFoot: _lastAlternatingLandingAt,
+      lastCount: _lastAcceptedJumpAt,
+      transitions: _alternatingTransitions,
+      referenceCounts: _consecutiveReferenceCounts,
+      lowerBodyOffset: _lowerBodyOffsetWindow.isEmpty
+          ? null
+          : _lowerBodyOffsetWindow.last,
+      guarded: _externalCameraShaking || isBodyDrifting,
+    );
+  }
+
+  void _resetObservedFootRhythm() {
+    _observedFootAt = null;
+    _observedFootAnchorAt = null;
+    _observedFootSide = 0;
+    _observedFootCycles = 0;
+  }
+
+  bool _hasObservedFootRhythm(Duration timestamp) {
+    final last = _observedFootAt;
+    return last != null &&
+        timestamp >= last &&
+        timestamp - last <= const Duration(milliseconds: 700) &&
+        _observedFootAnchorAt != null &&
+        timestamp - _observedFootAnchorAt! <= const Duration(seconds: 2) &&
+        _observedFootCycles >= 3 &&
+        !_externalCameraShaking &&
+        !isBodyDrifting;
+  }
+
+  void _observeFootCycle(
+    Duration timestamp,
+    int side,
+    bool valid, {
+    required bool independentMotion,
+  }) {
+    if (!valid) return;
+    final previous = _observedFootAt;
+    final gap = previous == null ? null : timestamp - previous;
+    final consecutive =
+        gap != null &&
+        gap >= const Duration(milliseconds: 250) &&
+        gap <= const Duration(milliseconds: 750) &&
+        side == _observedFootSide;
+    if (!consecutive) {
+      final lastCount = _lastAcceptedJumpAt;
+      final seeded =
+          lastCount != null &&
+          timestamp >= lastCount &&
+          timestamp - lastCount <= const Duration(milliseconds: 900) &&
+          !_walkingLock &&
+          _lastCountSource != 'foot_observed';
+      _observedFootCycles = seeded ? 1 : 0;
+      _observedFootAnchorAt = seeded ? lastCount : null;
+    } else if (_observedFootCycles > 0) {
+      _observedFootCycles++;
+      // Continue a trusted rhythm only while fresh torso or opposite-foot
+      // evidence supports it. A sequence of isolated leg lifts cannot renew
+      // its own anchor indefinitely.
+      if (independentMotion && _hasObservedFootRhythm(timestamp)) {
+        _observedFootAnchorAt = timestamp;
+      }
+    }
+    _observedFootAt = timestamp;
+    _observedFootSide = side;
+  }
+
   void _engageWalkingLock(Duration timestamp, {String reason = '检测到走动，暂停计数'}) {
+    if (_walkingLock) return;
     // The walking detector runs after the reference-cycle detector. If the
     // latest frame already contains coordinated whole-body jump evidence,
     // do not erase that in-flight cycle just because one heuristic sees a
     // gait-like alternation.
-    if (_hasReferenceCycleEvidence() || _hasCoordinatedVerticalMotion()) {
+    if (_hasRecentJumpEvidence(timestamp) ||
+        _hasObservedFootRhythm(timestamp) ||
+        _hasReferenceCycleEvidence() ||
+        _hasCoordinatedVerticalMotion() ||
+        _hasVerifiedAlternatingRhythm(timestamp)) {
       _lastDecision = '检测到走动，但保留整体起跳周期';
       return;
     }
@@ -1024,6 +1420,26 @@ class JumpCounter {
     _resetJumpBodyLift();
     _resetReferenceCycle(rebuildBaseline: true);
     _lastDecision = reason;
+  }
+
+  bool _hasRecentJumpEvidence(Duration timestamp) {
+    final lastCount = _lastAcceptedJumpAt;
+    return lastCount != null &&
+        timestamp >= lastCount &&
+        timestamp - lastCount <= const Duration(milliseconds: 500) &&
+        _footEvidenceMotion() >= 0.025 &&
+        _lowerBodyOffsetWindow.isNotEmpty &&
+        _lowerBodyOffsetWindow.last.abs() < 0.20;
+  }
+
+  double _footEvidenceMotion() {
+    if (_footEvidence.length < 2) return 0;
+    final left = _footEvidence.map((p) => p.left);
+    final right = _footEvidence.map((p) => p.right);
+    return math.max(
+      left.reduce(math.max) - left.reduce(math.min),
+      right.reduce(math.max) - right.reduce(math.min),
+    );
   }
 
   bool _isCameraJittering() {
@@ -1084,7 +1500,7 @@ class JumpCounter {
     }
 
     _bodyDriftUntil = timestamp + const Duration(milliseconds: 500);
-    _resetAfterCameraMotion();
+    _resetAfterCameraMotion(reason: 'body_drift');
     _lastDecision = '画面整体漂移，暂停计数';
     return true;
   }
@@ -1137,14 +1553,17 @@ class JumpCounter {
   /// Counts a full-body jump as a closed vertical motion cycle:
   /// reference position -> coordinated upward motion -> descent -> return.
   ///
-  /// This deliberately does not require a floor/contact baseline. The
-  /// external Core Motion state is used as a camera-stability gate, while the
-  /// pose stream supplies the movement and return-to-reference evidence.
+  /// A local foot motion window corroborates each accepted body cycle.
   void _updateReferenceCycle(
     JumpPoseSample sample, {
     required bool cameraMotionGuarded,
   }) {
-    if (!_usesReferenceCycle(sample)) return;
+    if (!_usesReferenceCycle(sample)) {
+      _referenceDecision = 'missing_full_body_inputs';
+      return;
+    }
+    _referenceEvaluated = true;
+    _referenceDecision = 'no_phase_change';
 
     final coreY = _referenceCoreYFor(sample);
     final previousCoreY = _previousReferenceCoreY;
@@ -1163,7 +1582,7 @@ class JumpCounter {
       _referenceBaselineSamples.add(coreY);
       if (_referenceBaselineSamples.length < referenceRebaseSampleCount) {
         _lastReferenceLift = 0.0;
-        _lastDecision = '等待参考姿态稳定，重建基线';
+        _setReferenceDecision('等待参考姿态稳定，重建基线');
         return;
       }
       final baseline = _percentile(_referenceBaselineSamples, 0.75);
@@ -1182,7 +1601,7 @@ class JumpCounter {
       _referenceReturnStreak = 0;
       _referenceSawCoordinatedLift = false;
       _lastReferenceLift = 0.0;
-      _lastDecision = '参考姿态稳定，完成基线重建';
+      _setReferenceDecision('参考姿态稳定，完成基线重建');
       return;
     }
 
@@ -1190,14 +1609,36 @@ class JumpCounter {
       _referenceCoreY = coreY;
       _referencePhase = _ReferenceCyclePhase.ready;
       _lastReferenceLift = 0.0;
-      _lastDecision = '建立起跳前参考姿态';
+      _setReferenceDecision('建立起跳前参考姿态');
       return;
     }
 
-    final takeoffThreshold = math.max(
+    final normalTakeoffThreshold = math.max(
       0.008,
       sample.bodySpan * referenceTakeoffRatio,
     );
+    // Recover small real hops when both feet and several upper-body groups
+    // rise together. Do not relax the reference threshold for gait, camera
+    // shake, or when the floor hasn't been calibrated.
+    final footThreshold = math.max(0.004, sample.bodySpan * 0.010);
+    final smallHopEvidence =
+        !_walkingLock &&
+        !cameraMotionGuarded &&
+        _groundLeftY != null &&
+        _groundRightY != null &&
+        sample.leftFootY != null &&
+        sample.rightFootY != null &&
+        _groundLeftY! - sample.leftFootY! >= footThreshold &&
+        _groundRightY! - sample.rightFootY! >= footThreshold &&
+        _lastMotionUpGroups >= 4 &&
+        _lastMotionActiveGroupCount >= 4 &&
+        _lastMotionScore >= 0.006;
+    final takeoffThreshold = smallHopEvidence
+        ? math.min(
+            normalTakeoffThreshold,
+            math.max(0.005, sample.bodySpan * 0.014),
+          )
+        : normalTakeoffThreshold;
     final returnTolerance = math.min(
       math.max(0.018, sample.bodySpan * referenceReturnToleranceRatio),
       0.045,
@@ -1243,9 +1684,13 @@ class JumpCounter {
     }
 
     if (_referencePhase == _ReferenceCyclePhase.ready) {
-      if (_maybeRecoverStaleReference(coreY, sample.bodySpan)) {
+      if (_maybeRecoverStaleReference(
+        coreY,
+        sample.bodySpan,
+        cameraMotionGuarded: cameraMotionGuarded,
+      )) {
         _lastReferenceLift = 0.0;
-        _lastDecision = '参考姿态偏高，已恢复基线';
+        _setReferenceDecision('参考姿态偏高，已恢复基线');
         return;
       }
       // Follow slow posture/camera drift only while the person is quiet. Once
@@ -1267,7 +1712,7 @@ class JumpCounter {
         _referencePeakLift = lift;
         _referenceReturnStreak = 0;
         _referenceSawCoordinatedLift = true;
-        _lastDecision = '参考姿态检测到整体起跳';
+        _setReferenceDecision('参考姿态检测到整体起跳');
       }
       return;
     }
@@ -1280,7 +1725,7 @@ class JumpCounter {
     final airborneAt = _referenceAirborneAt;
     if (airborneAt != null &&
         sample.timestamp - airborneAt >= maxAirborneDuration) {
-      _lastDecision = '参考姿态周期超时，重新建立基线';
+      _setReferenceDecision('参考姿态周期超时，重新建立基线');
       _resetReferenceCycle(rebuildBaseline: true, baselineSeed: coreY);
       return;
     }
@@ -1290,7 +1735,7 @@ class JumpCounter {
         (movedDownFromPrevious || _referenceDownStreak >= 2)) {
       _referencePhase = _ReferenceCyclePhase.returning;
       _referenceReturnStreak = 0;
-      _lastDecision = '参考姿态检测到回落';
+      _setReferenceDecision('参考姿态检测到回落');
     }
 
     if (_referencePhase != _ReferenceCyclePhase.returning) return;
@@ -1301,40 +1746,75 @@ class JumpCounter {
       _referenceReturnStreak = 0;
     }
     if (_referenceReturnStreak < referenceLandingConfirmFrames) {
-      _lastDecision = '回到参考姿态，确认落地';
+      _setReferenceDecision('回到参考姿态，确认落地');
       return;
     }
 
     final durationValid =
         airborneAt != null &&
-        sample.timestamp - airborneAt >= minAirborneDuration;
-    final intervalValid = _isValidInterval(sample.timestamp);
+        sample.timestamp - airborneAt >= minAirborneDuration &&
+        sample.timestamp - airborneAt <= const Duration(milliseconds: 900);
+    _lastFootEvidenceRange = _footEvidenceMotion();
+    final leftValues = _footEvidence.map((p) => p.left);
+    final rightValues = _footEvidence.map((p) => p.right);
+    final leftRange = _footEvidence.length < 2
+        ? 0.0
+        : leftValues.reduce(math.max) - leftValues.reduce(math.min);
+    final rightRange = _footEvidence.length < 2
+        ? 0.0
+        : rightValues.reduce(math.max) - rightValues.reduce(math.min);
+    final smallBilateralHop =
+        _footEvidence.length >= 3 &&
+        leftRange >= 0.006 &&
+        rightRange >= 0.006 &&
+        (leftRange - rightRange).abs() <= 0.001 &&
+        (_footEvidence.first.left - _footEvidence.last.left).abs() <= 0.002 &&
+        (_footEvidence.first.right - _footEvidence.last.right).abs() <= 0.002;
+    final footEvidenceValid =
+        _footEvidence.length >= 2 &&
+        (_lastFootEvidenceRange >= 0.014 || smallBilateralHop);
     final cameraBlocked = cameraMotionGuarded || _isCameraJittering();
     if (!_referenceSawCoordinatedLift) {
-      _lastDecision = '整体起跳证据不足';
+      _setReferenceDecision('整体起跳证据不足');
     } else if (cameraBlocked) {
-      _lastDecision = '手机姿态不稳定，暂停参考周期计数';
+      _setReferenceDecision('手机姿态不稳定，暂停参考周期计数');
     } else if (_walkingLock &&
         !_shouldOverrideWalkingLockForReferenceCycle(sample)) {
-      _lastDecision = '检测到走动，暂停参考周期计数';
+      _setReferenceDecision('检测到走动，暂停参考周期计数');
     } else if (!_countingEnabled) {
-      _lastDecision = '计数未开启';
+      _setReferenceDecision('计数未开启');
     } else if (!durationValid) {
-      _lastDecision = '参考周期滞空时间不足';
-    } else if (!intervalValid) {
-      _lastDecision = '参考周期间隔过短';
+      _setReferenceDecision('参考周期时间异常');
+    } else if (!footEvidenceValid ||
+        (state.totalJumps == 0 &&
+            _lastFootEvidenceRange < 0.025 &&
+            !smallBilateralHop)) {
+      _setReferenceDecision('参考周期缺少脚部动作证据');
     } else {
-      if (_walkingLock) {
+      final accepted = _submitJumpCandidate(
+        JumpEvent(
+          kind: JumpEventKind.body,
+          start: airborneAt,
+          end: sample.timestamp,
+        ),
+        source: 'reference',
+      );
+      if (accepted && _walkingLock) {
         _walkingLock = false;
         _walkingLockUntil = null;
       }
-      _acceptJump(sample.timestamp);
-      _lastDecision = '参考姿态回落，计数 +1';
+      _setReferenceDecision(
+        accepted ? '参考姿态回落，计数 +1' : '参考候选合并或过滤:$_lastEventDecision',
+      );
     }
     _resetReferenceCycle(rebuildBaseline: true, baselineSeed: coreY);
   }
 
-  bool _maybeRecoverStaleReference(double coreY, double bodySpan) {
+  bool _maybeRecoverStaleReference(
+    double coreY,
+    double bodySpan, {
+    required bool cameraMotionGuarded,
+  }) {
     final reference = _referenceCoreY;
     if (reference == null || _referenceCoreHistory.length < 6) {
       return false;
@@ -1342,13 +1822,28 @@ class JumpCounter {
     final candidate = _percentile(_referenceCoreHistory, 0.75);
     final requiredDelta = math.max(0.04, bodySpan * referenceRebaseDeltaRatio);
     final delta = candidate - reference;
-    if (delta < requiredDelta || coreY < reference + requiredDelta * 0.55) {
-      return false;
-    }
     final nearCandidateCount = _referenceCoreHistory
         .where((value) => value >= reference + requiredDelta * 0.55)
         .length;
-    if (nearCandidateCount < 3) return false;
+    final originalRecovery =
+        delta >= requiredDelta &&
+        coreY >= reference + requiredDelta * 0.55 &&
+        nearCandidateCount >= 3;
+    // A smaller shift is only accepted when a full recent window consistently
+    // supports it and no takeoff, walking or camera-guard is in progress.
+    final smallDelta = math.max(0.022, bodySpan * 0.06);
+    final smallVotes = _referenceCoreHistory
+        .where((value) => value >= reference + smallDelta * 0.55)
+        .length;
+    final sustainedRecovery =
+        !cameraMotionGuarded &&
+        !_walkingLock &&
+        _referenceAirborneAt == null &&
+        _referenceCoreHistory.length >= 10 &&
+        smallVotes >= 8 &&
+        delta >= smallDelta &&
+        coreY >= reference + smallDelta * 0.55;
+    if (!originalRecovery && !sustainedRecovery) return false;
 
     _referenceCoreY = candidate;
     _previousReferenceCoreY = coreY;
@@ -1420,6 +1915,644 @@ class JumpCounter {
     return _referencePeakLift >= strongLift;
   }
 
+  void _resetAlternatingCycle() {
+    _alternatingSupport = 0;
+    _alternatingTakeoffAt = null;
+    _alternatingSupportAt = null;
+    _alternatingDirectSwitch = false;
+    _alternatingTorsoBaseline = null;
+    _alternatingBodyLift = false;
+    _alternatingPeakTorsoLift = 0;
+    _alternatingLastSampleAt = null;
+    _alternatingLeft.reset();
+    _alternatingRight.reset();
+  }
+
+  void _resetLockedAlternatingProof() {
+    _lockedAlternatingProof = 0;
+    _lockedAlternatingFoot = 0;
+    _lockedAlternatingAt = null;
+    _lockedAlternatingSawAirborne = false;
+  }
+
+  void _updateAlternatingFoot(
+    _AlternatingFootState foot, {
+    required double clearance,
+    required double contact,
+    required double lifted,
+    required double? ankle,
+    required double? knee,
+    required double hip,
+    required bool updateBaseline,
+  }) {
+    foot.clearance = clearance;
+    if (clearance <= contact) {
+      foot.phase = _FootPhase.grounded;
+      if (updateBaseline) {
+        if (ankle != null) foot.ankleHipBaseline = ankle - hip;
+        if (knee != null) foot.kneeHipBaseline = knee - hip;
+      }
+    } else if (clearance >= lifted) {
+      foot.phase = _FootPhase.lifted;
+    }
+    if (ankle != null && foot.ankleHipBaseline != null) {
+      foot.ankleHipLift = math.max(
+        foot.ankleHipLift,
+        foot.ankleHipBaseline! - (ankle - hip),
+      );
+    }
+    if (knee != null && foot.kneeHipBaseline != null) {
+      foot.kneeHipLift = math.max(
+        foot.kneeHipLift,
+        foot.kneeHipBaseline! - (knee - hip),
+      );
+    }
+  }
+
+  void _updateAlternatingCycle(
+    JumpPoseSample sample, {
+    required bool cameraMotionGuarded,
+  }) {
+    _alternatingEvaluated = true;
+    if (!requireFullBodyForCounting ||
+        !_hasMultiPartInputs(sample) ||
+        !_looksLikeFullBody(sample) ||
+        _groundLeftY == null ||
+        _groundRightY == null ||
+        cameraMotionGuarded ||
+        _isCameraJittering() ||
+        !_countingEnabled) {
+      _resetLockedAlternatingProof();
+      _resetAlternatingCycle();
+      _alternatingDecision = cameraMotionGuarded
+          ? 'camera_guard'
+          : 'unavailable';
+      return;
+    }
+    final lastSample = _alternatingLastSampleAt;
+    if (lastSample != null &&
+        (sample.timestamp <= lastSample ||
+            sample.timestamp - lastSample > maxTransientPoseGap)) {
+      _resetAlternatingCycle();
+      _resetLockedAlternatingProof();
+      _alternatingDecision = 'sample_gap_reset';
+    }
+    _alternatingLastSampleAt = sample.timestamp;
+    final left = _groundLeftY! - sample.leftFootY!;
+    final right = _groundRightY! - sample.rightFootY!;
+    // Small alternating hops in the camera occupy only a few normalized
+    // pixels. Keep hysteresis and validate the cycle with torso and joint
+    // evidence rather than requiring a large visible foot clearance.
+    final contact = math.max(0.004, sample.bodySpan * 0.010);
+    final lifted = math.max(0.007, sample.bodySpan * 0.018);
+    final torso = _referenceCoreYFor(sample);
+    _updateAlternatingFoot(
+      _alternatingLeft,
+      clearance: left,
+      contact: contact,
+      lifted: lifted,
+      ankle: sample.leftAnkleY,
+      knee: sample.leftKneeY,
+      hip: sample.hipY!,
+      updateBaseline: _alternatingTakeoffAt == null,
+    );
+    _updateAlternatingFoot(
+      _alternatingRight,
+      clearance: right,
+      contact: contact,
+      lifted: lifted,
+      ankle: sample.rightAnkleY,
+      knee: sample.rightKneeY,
+      hip: sample.hipY!,
+      updateBaseline: _alternatingTakeoffAt == null,
+    );
+    if (_alternatingTakeoffAt != null &&
+        sample.timestamp - _alternatingTakeoffAt! >
+            const Duration(milliseconds: 900)) {
+      _resetAlternatingCycle();
+      _alternatingDecision = 'takeoff_timeout';
+      return;
+    }
+    if (_alternatingSupport == 0) {
+      if (left <= contact && right >= lifted) {
+        _alternatingSupport = 1;
+      } else if (right <= contact && left >= lifted) {
+        _alternatingSupport = 2;
+      }
+      if (_alternatingSupport != 0) {
+        _alternatingTorsoBaseline = torso;
+        _alternatingSupportAt = sample.timestamp;
+        _alternatingDecision = 'support_acquired';
+      } else {
+        _alternatingDecision = 'waiting_support';
+      }
+      return;
+    }
+    final supportLift = _alternatingSupport == 1 ? left : right;
+    final otherLift = _alternatingSupport == 1 ? right : left;
+    // A brief airborne phase can fall between camera frames. Keep the
+    // support-onset baseline and require real torso and joint movement when
+    // accepting a direct change of supporting foot.
+    _alternatingPeakTorsoLift = math.max(
+      _alternatingPeakTorsoLift,
+      _alternatingTorsoBaseline! - torso,
+    );
+    if (_alternatingSupportAt != null &&
+        sample.timestamp - _alternatingSupportAt! >
+            const Duration(milliseconds: 900) &&
+        _alternatingTakeoffAt == null) {
+      _resetAlternatingCycle();
+      _alternatingDecision = 'support_timeout';
+      return;
+    }
+    if (_alternatingTakeoffAt == null) {
+      if (supportLift >= lifted && otherLift >= lifted) {
+        _alternatingTakeoffAt = sample.timestamp;
+        _alternatingDecision = 'takeoff';
+      } else if (supportLift <= contact && otherLift >= lifted) {
+        _alternatingTorsoBaseline = math.max(_alternatingTorsoBaseline!, torso);
+        _alternatingDecision = 'waiting_takeoff';
+      } else if (otherLift <= contact && supportLift >= lifted) {
+        _alternatingTakeoffAt = _alternatingSupportAt;
+        _alternatingDirectSwitch = true;
+        _alternatingDecision = 'direct_support_switch';
+      } else if (otherLift <= contact && supportLift <= contact) {
+        // A brief double-contact frame does not prove that the old support
+        // changed. Keep the bounded support window and wait for the next
+        // movement; the existing support timeout still clears stale state.
+        _alternatingDecision = 'waiting_double_contact';
+      } else if (otherLift <= contact) {
+        _resetAlternatingCycle();
+        _alternatingDecision = 'support_changed_without_takeoff';
+      }
+    }
+    if (_alternatingTakeoffAt == null) return;
+    _alternatingPeakTorsoLift = math.max(
+      _alternatingPeakTorsoLift,
+      _alternatingTorsoBaseline! - torso,
+    );
+    if (_alternatingPeakTorsoLift >= math.max(0.004, sample.bodySpan * 0.011)) {
+      _alternatingBodyLift = true;
+    }
+    if (supportLift <= contact || otherLift <= contact) {
+      final started = _alternatingTakeoffAt!;
+      final landingFoot = left <= contact && right > contact
+          ? 1
+          : right <= contact && left > contact
+          ? 2
+          : 0;
+      final prior = _lastAlternatingLandingAt;
+      final cadence = prior == null ? null : sample.timestamp - prior;
+      final durationValid = sample.timestamp - started >= minAirborneDuration;
+      final supportFoot = _alternatingSupport == 1
+          ? _alternatingLeft
+          : _alternatingRight;
+      final relativeAvailable =
+          supportFoot.ankleHipBaseline != null ||
+          supportFoot.kneeHipBaseline != null;
+      final relativeLift = math.max(
+        supportFoot.ankleHipLift,
+        supportFoot.kneeHipLift,
+      );
+      final relativeValid =
+          !relativeAvailable ||
+          relativeLift >= sample.bodySpan * 0.004 ||
+          _alternatingPeakTorsoLift >= sample.bodySpan * 0.025;
+      // A direct foot switch has no observed airborne frame. Demand stronger
+      // torso evidence and real joint-relative lift to avoid counting steps.
+      final directSwitchValid =
+          !_alternatingDirectSwitch ||
+          (relativeAvailable &&
+              relativeLift >= sample.bodySpan * 0.008 &&
+              _alternatingPeakTorsoLift >=
+                  math.max(0.006, sample.bodySpan * 0.016));
+      final validMotion =
+          _alternatingBodyLift &&
+          durationValid &&
+          relativeValid &&
+          directSwitchValid &&
+          landingFoot != 0;
+      var recoveredWalkingLock = false;
+      if (!_walkingLock) {
+        _resetLockedAlternatingProof();
+      } else if (validMotion && sample.lowerBodyOffset.abs() < 0.20) {
+        final previous = _lockedAlternatingAt;
+        final gap = previous == null ? null : sample.timestamp - previous;
+        final alternating =
+            gap != null &&
+            gap >= const Duration(milliseconds: 160) &&
+            gap <= const Duration(milliseconds: 750) &&
+            _lockedAlternatingFoot != _alternatingSupport;
+        if (!alternating) {
+          _lockedAlternatingProof = 0;
+          _lockedAlternatingSawAirborne = false;
+        }
+        _lockedAlternatingProof++;
+        _lockedAlternatingFoot = _alternatingSupport;
+        _lockedAlternatingAt = sample.timestamp;
+        _lockedAlternatingSawAirborne |= !_alternatingDirectSwitch;
+        // Airborne frames can be missed at camera frame rate. Direct switches
+        // already require both torso and joint-relative motion above; require
+        // an extra alternating cycle before using them to recover.
+        if (_lockedAlternatingProof >=
+            (_lockedAlternatingSawAirborne ? 3 : 4)) {
+          _walkingLock = false;
+          _walkingLockUntil = null;
+          _walkingAlternations = 0;
+          _previousUnilateralState = 0;
+          _offsetAlternations = 0;
+          _previousOffsetSign = 0;
+          recoveredWalkingLock = true;
+        }
+      } else {
+        _resetLockedAlternatingProof();
+      }
+      final reason = !_alternatingBodyLift
+          ? 'no_torso_lift'
+          : !durationValid
+          ? 'airtime_short'
+          : _walkingLock
+          ? 'walking_lock'
+          : 'counted';
+      var finalReason = reason == 'counted' && !relativeValid
+          ? 'no_leg_relative_lift'
+          : reason == 'counted' && !directSwitchValid
+          ? 'direct_switch_evidence_low'
+          : reason;
+      if (finalReason == 'counted') {
+        final kind = _alternatingSupport == 1
+            ? JumpEventKind.left
+            : JumpEventKind.right;
+        final accepted = _submitJumpCandidate(
+          JumpEvent(kind: kind, start: started, end: sample.timestamp),
+          source: 'alternating',
+        );
+        if (!accepted) finalReason = _lastEventReason;
+      }
+      _alternatingLastEvent =
+          'reason:$finalReason,support:$_alternatingSupport,hopFoot:${_alternatingSupport == 1 ? "left" : "right"},landing:$landingFoot,airMs:${(sample.timestamp - started).inMilliseconds},torso:${_formatDiagnostic(_alternatingPeakTorsoLift)},relative:${_formatDiagnostic(relativeLift)},relativeAvailable:$relativeAvailable,direct:$_alternatingDirectSwitch,interval:${cadence?.inMilliseconds ?? -1},lockRecovered:$recoveredWalkingLock';
+      if (finalReason == 'counted') {
+        _lastDecision = '交替跳落地，计数 +1';
+        if (landingFoot != 0 &&
+            _lastAlternatingLandingFoot != 0 &&
+            landingFoot != _lastAlternatingLandingFoot &&
+            cadence != null &&
+            cadence <= maxJumpInterval) {
+          _alternatingTransitions++;
+        } else if (cadence == null || cadence > maxJumpInterval) {
+          _alternatingTransitions = 0;
+        }
+        _lastAlternatingLandingAt = sample.timestamp;
+        _lastAlternatingLandingFoot = landingFoot;
+        if (recoveredWalkingLock) _alternatingTransitions = 1;
+      }
+      final rearmSupport =
+          landingFoot != 0 &&
+          (finalReason == 'counted' ||
+              finalReason == 'merged_with_body' ||
+              finalReason == 'simultaneous_feet' ||
+              (finalReason == 'duplicate_same_source' && validMotion) ||
+              finalReason == 'interval_short' ||
+              (finalReason == 'walking_lock' && validMotion));
+      _resetAlternatingCycle();
+      if (rearmSupport) {
+        // This landing is simultaneously the next foot's support frame.
+        // Preserve it so continuous left-right hops are not paired together.
+        _alternatingSupport = landingFoot;
+        _alternatingSupportAt = sample.timestamp;
+        _alternatingLastSampleAt = sample.timestamp;
+        _alternatingTorsoBaseline = torso;
+        final foot = landingFoot == 1 ? _alternatingLeft : _alternatingRight;
+        _updateAlternatingFoot(
+          foot,
+          clearance: landingFoot == 1 ? left : right,
+          contact: contact,
+          lifted: lifted,
+          ankle: landingFoot == 1 ? sample.leftAnkleY : sample.rightAnkleY,
+          knee: landingFoot == 1 ? sample.leftKneeY : sample.rightKneeY,
+          hip: sample.hipY!,
+          updateBaseline: true,
+        );
+      }
+      _alternatingDecision = finalReason;
+    }
+  }
+
+  void _resetIndependentFootCycles() {
+    _independentLeft.reset();
+    _independentRight.reset();
+  }
+
+  void _updateIndependentFootCycles(
+    JumpPoseSample sample, {
+    required bool cameraMotionGuarded,
+  }) {
+    if (!requireFullBodyForCounting ||
+        !_countingEnabled ||
+        cameraMotionGuarded ||
+        _isCameraJittering() ||
+        !_hasMultiPartInputs(sample) ||
+        !_looksLikeFullBody(sample) ||
+        _groundLeftY == null ||
+        _groundRightY == null) {
+      _resetIndependentFootCycles();
+      return;
+    }
+    _updateIndependentFoot(
+      _independentLeft,
+      sample,
+      left: true,
+      shadow: _walkingLock,
+    );
+    _updateIndependentFoot(
+      _independentRight,
+      sample,
+      left: false,
+      shadow: _walkingLock,
+    );
+  }
+
+  void _updateIndependentFoot(
+    _IndependentFootCycle foot,
+    JumpPoseSample sample, {
+    required bool left,
+    required bool shadow,
+  }) {
+    final previous = foot.lastFrame;
+    if (previous != null &&
+        (sample.timestamp <= previous ||
+            sample.timestamp - previous > maxTransientPoseGap)) {
+      foot.reset();
+    }
+    foot.lastFrame = sample.timestamp;
+    final y = left ? sample.leftFootY! : sample.rightFootY!;
+    final floor = left ? _groundLeftY! : _groundRightY!;
+    final ankle = left ? sample.leftAnkleY : sample.rightAnkleY;
+    final knee = left ? sample.leftKneeY : sample.rightKneeY;
+    final hip = sample.hipY!;
+    final torso = _referenceCoreYFor(sample);
+    final clearance = floor - y;
+    final otherClearance = left
+        ? _groundRightY! - sample.rightFootY!
+        : _groundLeftY! - sample.leftFootY!;
+    final contact = math.max(0.004, sample.bodySpan * 0.010);
+    final lift = math.max(0.007, sample.bodySpan * 0.018);
+    if (clearance <= contact) {
+      final started = foot.started;
+      if (started != null) {
+        final timeValid =
+            sample.timestamp - started >= minAirborneDuration &&
+            sample.timestamp - started <= const Duration(milliseconds: 900);
+        final observedValid =
+            timeValid &&
+            foot.peakClearance >= math.max(0.018, sample.bodySpan * 0.05) &&
+            foot.peakRelative >= math.max(0.025, sample.bodySpan * 0.07) &&
+            sample.lowerBodyOffset.abs() < 0.20;
+        _observeFootCycle(
+          sample.timestamp,
+          left ? 1 : 2,
+          observedValid,
+          independentMotion:
+              foot.peakTorso >= math.max(0.004, sample.bodySpan * 0.011) ||
+              foot.peakOtherClearance >=
+                  math.max(0.003, sample.bodySpan * 0.008),
+        );
+        final observedRhythm =
+            observedValid &&
+            _observedFootSide == (left ? 1 : 2) &&
+            _hasObservedFootRhythm(sample.timestamp);
+        final singleFootRhythm =
+            (_hasVerifiedAlternatingRhythm(sample.timestamp) ||
+                observedRhythm) &&
+            foot.peakRelative >= math.max(0.015, sample.bodySpan * 0.04);
+        final motionValid =
+            (foot.peakTorso >= math.max(0.004, sample.bodySpan * 0.011) ||
+                (observedRhythm && observedValid)) &&
+            (foot.peakRelative >= sample.bodySpan * 0.004 ||
+                foot.peakTorso >= sample.bodySpan * 0.025) &&
+            (foot.peakOtherClearance >=
+                    math.max(0.003, sample.bodySpan * 0.008) ||
+                singleFootRhythm);
+        final torsoThreshold = math.max(0.004, sample.bodySpan * 0.011);
+        final otherThreshold = math.max(0.003, sample.bodySpan * 0.008);
+        final rejectedSupportEvidence =
+            _alternatingDecision == 'no_leg_relative_lift' ||
+            _alternatingDecision == 'direct_switch_evidence_low' ||
+            _alternatingDecision == 'no_torso_lift' ||
+            _alternatingDecision == 'startup_short' ||
+            _alternatingDecision == 'walking_lock';
+        if (shadow && observedRhythm && observedValid) {
+          _walkingLock = false;
+          _walkingLockUntil = null;
+          _walkingAlternations = 0;
+          _previousUnilateralState = 0;
+        }
+        if (_walkingLock) {
+          foot.decision = 'walking_shadow';
+        } else if (timeValid &&
+            motionValid &&
+            foot.peakClearance >= lift &&
+            (!rejectedSupportEvidence || observedRhythm)) {
+          final accepted = _submitJumpCandidate(
+            JumpEvent(
+              kind: left ? JumpEventKind.left : JumpEventKind.right,
+              start: started,
+              end: sample.timestamp,
+            ),
+            source: observedRhythm ? 'foot_observed' : 'foot_cycle',
+          );
+          foot.decision = accepted ? 'counted' : _lastEventDecision;
+        } else {
+          foot.decision = 'evidence_low';
+        }
+        final detail =
+            'start:${started.inMilliseconds},end:${sample.timestamp.inMilliseconds},ms:${(sample.timestamp - started).inMilliseconds},result:${foot.decision},torso:${_formatDiagnostic(foot.peakTorso)},torsoMin:${_formatDiagnostic(torsoThreshold)},rel:${_formatDiagnostic(foot.peakRelative)},lift:${_formatDiagnostic(foot.peakClearance)},liftMin:${_formatDiagnostic(lift)},other:${_formatDiagnostic(foot.peakOtherClearance)},otherMin:${_formatDiagnostic(otherThreshold)},singleRhythm:$singleFootRhythm,observedRhythm:$observedRhythm,observedCycles:$_observedFootCycles,span:${_formatDiagnostic(sample.bodySpan)},timeOk:$timeValid,motionOk:$motionValid,altBlock:$rejectedSupportEvidence';
+        if (left) {
+          _lastLeftFootCycle = detail;
+        } else {
+          _lastRightFootCycle = detail;
+        }
+        _footCycleSequence++;
+      } else {
+        foot.decision = 'contact';
+      }
+      foot.armed = true;
+      foot.started = null;
+      foot.torsoBaseline = torso;
+      foot.ankleHipBaseline = ankle == null ? null : ankle - hip;
+      foot.kneeHipBaseline = knee == null ? null : knee - hip;
+      foot.peakTorso = 0;
+      foot.peakRelative = 0;
+      foot.peakClearance = 0;
+      foot.peakOtherClearance = 0;
+      return;
+    }
+    if (!foot.armed) {
+      foot.decision = 'waiting_contact';
+      return;
+    }
+    if (clearance >= lift) foot.started ??= sample.timestamp;
+    if (foot.started == null) return;
+    if (sample.timestamp - foot.started! > maxAirborneDuration) {
+      foot.reset();
+      foot.decision = 'timeout';
+      return;
+    }
+    foot.peakClearance = math.max(foot.peakClearance, clearance);
+    foot.peakOtherClearance = math.max(foot.peakOtherClearance, otherClearance);
+    foot.peakTorso = math.max(foot.peakTorso, foot.torsoBaseline! - torso);
+    if (ankle != null && foot.ankleHipBaseline != null) {
+      foot.peakRelative = math.max(
+        foot.peakRelative,
+        foot.ankleHipBaseline! - (ankle - hip),
+      );
+    }
+    if (knee != null && foot.kneeHipBaseline != null) {
+      foot.peakRelative = math.max(
+        foot.peakRelative,
+        foot.kneeHipBaseline! - (knee - hip),
+      );
+    }
+    foot.decision = 'in_flight';
+  }
+
+  bool _tryCalibrateGroundDuringMotion(JumpPoseSample sample) {
+    if (!requireFullBodyForCounting ||
+        !_countingEnabled ||
+        _walkingLock ||
+        _externalCameraShaking ||
+        isBodyDrifting ||
+        !_hasMultiPartInputs(sample) ||
+        !_looksLikeFullBody(sample)) {
+      _motionGroundSamples.clear();
+      return false;
+    }
+    if (_motionGroundSamples.isNotEmpty &&
+        (sample.timestamp <= _motionGroundSamples.last.timestamp ||
+            sample.timestamp - _motionGroundSamples.last.timestamp >
+                maxTransientPoseGap)) {
+      _motionGroundSamples.clear();
+    }
+    _motionGroundSamples.add(
+      _MotionGroundSample(
+        sample.timestamp,
+        sample.leftFootY!,
+        sample.rightFootY!,
+      ),
+    );
+    if (_motionGroundSamples.length > 36) _motionGroundSamples.removeAt(0);
+    if (_motionGroundSamples.length < 18 ||
+        sample.timestamp - _motionGroundSamples.first.timestamp <
+            const Duration(milliseconds: 600)) {
+      return false;
+    }
+    final left = _motionGroundSamples.map((x) => x.left).toList();
+    final right = _motionGroundSamples.map((x) => x.right).toList();
+    final leftFloor = _percentile(left, 0.85);
+    final rightFloor = _percentile(right, 0.85);
+    // One mistracked landmark must not establish the floor by itself.
+    final tolerance = math.max(0.006, sample.bodySpan * 0.018);
+    if (left.where((v) => v >= leftFloor - tolerance).length < 3 ||
+        right.where((v) => v >= rightFloor - tolerance).length < 3) {
+      return false;
+    }
+    _groundLeftY = leftFloor;
+    _groundRightY = rightFloor;
+    _groundCalibrationSequence++;
+    _groundCalibrationDecision = 'calibrated_motion_window';
+    _recentLeftFootSamples
+      ..clear()
+      ..add(leftFloor);
+    _recentRightFootSamples
+      ..clear()
+      ..add(rightFloor);
+    _groundedHeadY = sample.headY;
+    _groundedHipY = sample.hipY;
+    _groundedKneeY = sample.kneeY;
+    _motionGroundSamples.clear();
+    return true;
+  }
+
+  /// Rebuild a stale floor only after both independently moving feet remain
+  /// away from it for a full reliable window. Never use one airborne frame.
+  bool _tryRebaseStaleGround(JumpPoseSample sample) {
+    if (!_countingEnabled ||
+        !requireFullBodyForCounting ||
+        _walkingLock ||
+        _externalCameraShaking ||
+        isBodyDrifting ||
+        !_hasMultiPartInputs(sample) ||
+        !_looksLikeFullBody(sample) ||
+        _groundLeftY == null ||
+        _groundRightY == null) {
+      _staleGroundSamples.clear();
+      return false;
+    }
+    final gap = math.max(0.025, sample.bodySpan * 0.05);
+    // Start on a joint discrepancy, then keep the window even if an
+    // occasional frame comes close to the old floor. The percentile checks
+    // below require the discrepancy to persist across most of the window.
+    if (_staleGroundSamples.isEmpty &&
+        (_groundLeftY! - sample.leftFootY! < gap ||
+            _groundRightY! - sample.rightFootY! < gap)) {
+      return false;
+    }
+    if (_staleGroundSamples.isNotEmpty &&
+        (sample.timestamp <= _staleGroundSamples.last.timestamp ||
+            sample.timestamp - _staleGroundSamples.last.timestamp >
+                maxTransientPoseGap)) {
+      _staleGroundSamples.clear();
+    }
+    _staleGroundSamples.add(
+      _MotionGroundSample(
+        sample.timestamp,
+        sample.leftFootY!,
+        sample.rightFootY!,
+      ),
+    );
+    if (_staleGroundSamples.length > 48) _staleGroundSamples.removeAt(0);
+    if (_staleGroundSamples.length < 24 ||
+        sample.timestamp - _staleGroundSamples.first.timestamp <
+            const Duration(milliseconds: 900)) {
+      return false;
+    }
+    final left = _staleGroundSamples.map((s) => s.left).toList();
+    final right = _staleGroundSamples.map((s) => s.right).toList();
+    final leftFloor = _percentile(left, 0.85);
+    final rightFloor = _percentile(right, 0.85);
+    final variation = math.max(0.009, sample.bodySpan * 0.02);
+    final tolerance = math.max(0.006, sample.bodySpan * 0.018);
+    if (left.reduce(math.max) - left.reduce(math.min) < variation ||
+        right.reduce(math.max) - right.reduce(math.min) < variation ||
+        left.where((v) => v >= leftFloor - tolerance).length < 4 ||
+        right.where((v) => v >= rightFloor - tolerance).length < 4 ||
+        _groundLeftY! - leftFloor < gap ||
+        _groundRightY! - rightFloor < gap) {
+      return false;
+    }
+    _groundLeftY = leftFloor;
+    _groundRightY = rightFloor;
+    _groundCalibrationSequence++;
+    _groundCalibrationDecision = 'rebased_stale_motion';
+    _groundResetReason = 'stale_floor';
+    _groundResetSequence++;
+    _recentLeftFootSamples
+      ..clear()
+      ..add(leftFloor);
+    _recentRightFootSamples
+      ..clear()
+      ..add(rightFloor);
+    _staleGroundSamples.clear();
+    _resetIndependentFootCycles();
+    _resetAlternatingCycle();
+    _airborneAt = null;
+    _resetJumpBodyLift();
+    _groundedHeadY = sample.headY;
+    _groundedHipY = sample.hipY;
+    _groundedKneeY = sample.kneeY;
+    return true;
+  }
+
   bool _updateGroundCycle(
     JumpPoseSample sample, {
     required bool suppressCounting,
@@ -1427,13 +2560,17 @@ class JumpCounter {
     final leftY = sample.leftFootY!;
     final rightY = sample.rightFootY!;
     if (_groundLeftY == null || _groundRightY == null) {
+      if (_tryCalibrateGroundDuringMotion(sample)) return false;
       // Do not calibrate the contact floor while the person is already moving
       // upward. Otherwise the first jump can become the new "ground".
       if (_lastMotionActive && _lastMotionScore > 0.012) {
+        _groundCalibrationDecision = 'cleared_motion';
+        _groundMotionClearCount++;
         _groundLeftSamples.clear();
         _groundRightSamples.clear();
         return false;
       }
+      _groundCalibrationDecision = 'collecting';
       _groundLeftSamples.add(leftY);
       _groundRightSamples.add(rightY);
       if (_groundLeftSamples.length < groundCalibrationFrameCount) {
@@ -1442,6 +2579,9 @@ class JumpCounter {
       // Do not let one noisy foot landmark define the contact floor. A high
       // percentile is still conservative for contact, but is more stable
       // than the absolute maximum for small hops.
+      _groundCalibrationDecision = 'calibrated';
+      _groundCalibrationSequence++;
+      _motionGroundSamples.clear();
       _groundLeftY = _percentile(_groundLeftSamples, 0.75);
       _groundRightY = _percentile(_groundRightSamples, 0.75);
       _recentLeftFootSamples
@@ -1456,6 +2596,8 @@ class JumpCounter {
       return false;
     }
 
+    if (_tryRebaseStaleGround(sample)) return false;
+    _groundCalibrationDecision = 'ready';
     // Only update the contact baseline after a confirmed grounded frame. If
     // airborne frames enter this window, the baseline follows the jumper up
     // and erases low-amplitude hops.
@@ -1629,7 +2771,11 @@ class JumpCounter {
         _walkingAlternations++;
       }
       _previousUnilateralState = unilateralState;
-      if (_walkingAlternations >= 2 &&
+      if (!_walkingLock &&
+          _walkingAlternations >= 2 &&
+          !_hasRecentJumpEvidence(sample.timestamp) &&
+          !_hasObservedFootRhythm(sample.timestamp) &&
+          !_hasVerifiedAlternatingRhythm(sample.timestamp) &&
           !_hasReferenceCycleEvidence() &&
           !_hasCoordinatedVerticalMotion()) {
         _walkingLock = true;
@@ -1657,7 +2803,6 @@ class JumpCounter {
           _isCameraShaking();
       final airborneDurationValid =
           sample.timestamp - airborneAt >= minAirborneDuration;
-      final intervalValid = _isValidInterval(sample.timestamp);
       final pacedInterval = _isPacedInterval(sample.timestamp);
       final multiPartMotionValid =
           !requireFullBodyForCounting ||
@@ -1672,10 +2817,20 @@ class JumpCounter {
           !cameraShaking &&
           _countingEnabled &&
           airborneDurationValid &&
-          intervalValid &&
           multiPartMotionValid) {
-        _acceptJump(sample.timestamp);
-        _lastDecision = pacedInterval ? '落地确认，计数 +1' : '落地确认，计数 +1，节奏重置';
+        final accepted = _submitJumpCandidate(
+          JumpEvent(
+            kind: JumpEventKind.both,
+            start: airborneAt,
+            end: sample.timestamp,
+          ),
+          source: 'two_feet',
+        );
+        _lastDecision = !accepted
+            ? '双脚候选合并或过滤:$_lastEventDecision'
+            : pacedInterval
+            ? '落地确认，计数 +1'
+            : '落地确认，计数 +1，节奏重置';
       } else {
         _lastDecision = suppressCounting
             ? '参考姿态周期接管计数'
@@ -1689,8 +2844,6 @@ class JumpCounter {
             ? '多部位运动证据不足'
             : !airborneDurationValid
             ? '滞空持续时间不足'
-            : !intervalValid
-            ? '落地间隔过短'
             : '落地条件未满足';
       }
       if (softGrounded) {
@@ -2042,17 +3195,6 @@ class JumpCounter {
     return _smoothedY!;
   }
 
-  bool _isValidInterval(Duration timestamp) {
-    final lastJumpAt = _lastAcceptedJumpAt;
-    if (lastJumpAt == null) {
-      return true;
-    }
-    final interval = timestamp - lastJumpAt;
-    // The upper bound describes a rhythm break, not an invalid repetition.
-    // A valid landing after a temporarily slow cycle must still be counted.
-    return interval >= minJumpInterval;
-  }
-
   bool _isPacedInterval(Duration timestamp) {
     final lastJumpAt = _lastAcceptedJumpAt;
     if (lastJumpAt == null) return true;
@@ -2060,15 +3202,49 @@ class JumpCounter {
     return interval >= minJumpInterval && interval <= maxJumpInterval;
   }
 
-  void _acceptJump(Duration timestamp) {
+  bool _submitJumpCandidate(JumpEvent event, {required String source}) {
+    if (state.totalJumps == 0 &&
+        (source == 'alternating' || source == 'foot_cycle') &&
+        event.end - event.start < const Duration(milliseconds: 100)) {
+      _candidateSequence++;
+      _lastEventDecision = '${event.kind.name}:startup_short';
+      _lastEventReason = 'startup_short';
+      _lastCandidateDetails =
+          'kind:${event.kind.name},start:${event.start.inMilliseconds},end:${event.end.inMilliseconds},source:$source,result:startup_short,against:-';
+      _candidateTrace.add((_candidateSequence, _lastCandidateDetails));
+      if (_candidateTrace.length > 16) _candidateTrace.removeAt(0);
+      return false;
+    }
+    final decision = _eventArbiter.submit(event);
+    _candidateSequence++;
+    _lastEventDecision = '${event.kind.name}:${decision.reason}';
+    _lastEventReason = decision.reason;
+    _lastCandidateDetails =
+        'kind:${event.kind.name},start:${event.start.inMilliseconds},end:${event.end.inMilliseconds},source:$source,result:${decision.reason},against:${_eventArbiter.lastContext}';
+    _candidateTrace.add((_candidateSequence, _lastCandidateDetails));
+    if (_candidateTrace.length > 16) _candidateTrace.removeAt(0);
+    if (decision.accepted) _acceptJump(event.end, source: source);
+    return decision.accepted;
+  }
+
+  void _acceptJump(Duration timestamp, {String source = 'body'}) {
+    _lastCountSource = source;
+    if (source != 'foot_observed' && _observedFootCycles > 0) {
+      _observedFootAnchorAt = timestamp;
+    }
     final lastJumpAt = _lastAcceptedJumpAt;
     final interval = lastJumpAt == null ? null : timestamp - lastJumpAt;
+    if (source == 'reference' &&
+        interval != null &&
+        interval > Duration.zero &&
+        interval <= const Duration(milliseconds: 650)) {
+      _consecutiveReferenceCounts++;
+    } else {
+      _consecutiveReferenceCounts = 0;
+    }
     final pacedInterval = interval == null || interval <= maxJumpInterval;
     final currentStreak = pacedInterval ? state.currentStreak + 1 : 1;
-    final bpm =
-        !pacedInterval || interval == null || interval.inMilliseconds == 0
-        ? state.currentBpm
-        : (60000 / interval.inMilliseconds).round();
+    final bpm = _paceEstimator.record(timestamp);
 
     _lastAcceptedJumpAt = timestamp;
     _candidateApexY = null;
@@ -2082,7 +3258,7 @@ class JumpCounter {
       longestStreak: currentStreak > state.longestStreak
           ? currentStreak
           : state.longestStreak,
-      currentBpm: pacedInterval ? bpm : 0,
+      currentBpm: bpm,
       interruptions: pacedInterval
           ? state.interruptions
           : state.interruptions + 1,

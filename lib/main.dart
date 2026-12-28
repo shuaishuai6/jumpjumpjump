@@ -23,6 +23,14 @@ import 'package:video_player/video_player.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
 import 'jump_counter.dart';
+import 'background_motion_shadow.dart';
+import 'visual_stillness_gate.dart';
+import 'alternating_frame_buffer.dart';
+import 'visual_hop_tracker.dart';
+import 'pose_inference_budget.dart';
+import 'unified_jump_counter.dart';
+import 'pose_overlay_smoother.dart';
+import 'jump_trace_gate.dart';
 import 'exercise_counter.dart';
 import 'course_plan.dart';
 import 'notification_service.dart';
@@ -36,8 +44,19 @@ import 'motion_game.dart';
 import 'motion_game_page.dart';
 import 'non_mirrored_camera_preview.dart';
 import 'privacy_consent_gate.dart';
+import 'duo_orientation_guard.dart';
+import 'duo_navigation_rail.dart';
 
 const _fruitGameLogoAsset = 'assets/motion_game/fruit_game_logo.png';
+
+// Opt in to expensive per-frame diagnostics and comparison counters.
+const _verbosePoseLogs = bool.fromEnvironment('POSE_VERBOSE_LOGS');
+const _jumpDiagnosticLogs =
+    bool.fromEnvironment('JUMP_DIAGNOSTICS') ||
+    bool.fromEnvironment('BACKGROUND_MOTION_SHADOW');
+const _backgroundShadowEnabled = bool.fromEnvironment(
+  'BACKGROUND_MOTION_SHADOW',
+);
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -130,6 +149,9 @@ String appLocalized(BuildContext context, String simplified) {
     '系': '系',
     '繁': '繁',
     '体': '體',
+    '显': '顯',
+    '隐': '隱',
+    '线': '線',
     '中': '中',
     '文': '文',
     '完': '完',
@@ -266,13 +288,15 @@ class _MyAppState extends State<MyApp> {
     return MaterialApp(
       title: '跳跳跳绳',
       debugShowCheckedModeBanner: false,
-      builder: (context, child) => AnnotatedRegion<SystemUiOverlayStyle>(
-        value: const SystemUiOverlayStyle(
-          statusBarColor: Colors.transparent,
-          statusBarIconBrightness: Brightness.dark,
-          statusBarBrightness: Brightness.light,
+      builder: (context, child) => DuoOrientationGuard(
+        child: AnnotatedRegion<SystemUiOverlayStyle>(
+          value: const SystemUiOverlayStyle(
+            statusBarColor: Colors.transparent,
+            statusBarIconBrightness: Brightness.dark,
+            statusBarBrightness: Brightness.light,
+          ),
+          child: child!,
         ),
-        child: child!,
       ),
       // null lets Flutter resolve the device locale. Unsupported locales fall
       // back to Simplified Chinese through localeResolutionCallback.
@@ -422,6 +446,7 @@ class MotionStabilityService {
   MotionStabilityState _state = const MotionStabilityState.idle();
   ValueChanged<MotionStabilityState>? _onChanged;
 
+  int? thermalState;
   MotionStabilityState get state => _state;
 
   Future<void> start(ValueChanged<MotionStabilityState> onChanged) async {
@@ -437,11 +462,23 @@ class MotionStabilityService {
         final response = await _channel.invokeMapMethod<String, dynamic>(
           'getMotionState',
         );
+        thermalState = response?['thermalState'] as int?;
         final nextState = MotionStabilityState(
           guarded: response?['guarded'] == true,
           shouldWarn: response?['warning'] == true,
         );
         if (nextState == _state) return;
+        if (_jumpDiagnosticLogs) {
+          debugPrint(
+            '[MotionEvidence] guarded=${nextState.guarded} '
+            'warning=${nextState.shouldWarn} '
+            'shift=${response?["attitudeShift"]} '
+            'rotation=${response?["rotationMagnitude"]} '
+            'acceleration=${response?["accelerationMagnitude"]} '
+            'warningSamples=${response?["warningSamples"]} '
+            'reason=${response?["guardReason"]}',
+          );
+        }
         _state = nextState;
         _onChanged?.call(nextState);
       } on PlatformException {
@@ -583,7 +620,7 @@ enum _FreeLimitAction { membership }
 
 class _JumpingRhythmAppState extends State<JumpingRhythmApp>
     with WidgetsBindingObserver {
-  int _tabIndex = 0;
+  int _tabIndex = duoNavigationIndex.value;
   final TrainingHistoryStore _historyStore = TrainingHistoryStore();
   final UserSettingsStore _settingsStore = UserSettingsStore();
   final CourseProgressStore _courseProgressStore = CourseProgressStore();
@@ -597,13 +634,31 @@ class _JumpingRhythmAppState extends State<JumpingRhythmApp>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    duoNavigationIndex.addListener(_onDuoNavigationIndexChanged);
     unawaited(_loadUserData());
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    duoNavigationIndex.removeListener(_onDuoNavigationIndexChanged);
     super.dispose();
+  }
+
+  void _onDuoNavigationIndexChanged() {
+    final index = duoNavigationIndex.value;
+    if (!mounted || index == _tabIndex) return;
+    setState(() => _tabIndex = index);
+    if (index == 0) unawaited(_refreshHomeCourseSummary());
+  }
+
+  void _selectTab(int index) {
+    if (duoNavigationIndex.value != index) {
+      duoNavigationIndex.value = index;
+      return;
+    }
+    if (_tabIndex != index) setState(() => _tabIndex = index);
+    if (index == 0) unawaited(_refreshHomeCourseSummary());
   }
 
   @override
@@ -650,7 +705,7 @@ class _JumpingRhythmAppState extends State<JumpingRhythmApp>
         records: _records,
         dailyGoal: _dailyJumpGoal,
         courseSummary: _homeCourseSummary,
-        onOpenTraining: () => setState(() => _tabIndex = 2),
+        onOpenTraining: () => _selectTab(2),
         onOpenMotionGame: () => _openMotionGame(MotionGameType.rhythm),
         onOpenPacDotGame: () => _openMotionGame(MotionGameType.pacDots),
       ),
@@ -671,28 +726,58 @@ class _JumpingRhythmAppState extends State<JumpingRhythmApp>
     ];
 
     return Scaffold(
-      body: SafeArea(
-        top: false,
-        bottom: false,
-        child: Stack(
-          children: [
-            Positioned.fill(child: pages[_tabIndex]),
-            Positioned(
-              left: 0,
-              right: 0,
-              bottom: 0,
-              child: RhythmBottomNav(
-                currentIndex: _tabIndex,
-                onSelected: (index) {
-                  setState(() => _tabIndex = index);
-                  if (index == 0) {
-                    unawaited(_refreshHomeCourseSummary());
-                  }
-                },
-              ),
+      body: ValueListenableBuilder<bool>(
+        valueListenable: duoVerticalNavigationActive,
+        builder: (context, useVerticalNavigation, _) {
+          final trailingSafeArea = MediaQuery.viewPaddingOf(context).right;
+          final trailingMargin = useVerticalNavigation
+              ? duoNavigationTrailingMargin(context)
+              : 0.0;
+          if (kDebugMode && useVerticalNavigation) {
+            debugPrint(
+              '[DuoLayout] vertical rail enabled, '
+              'rightSafeArea=$trailingSafeArea, trailingMargin=$trailingMargin',
+            );
+          }
+          return SafeArea(
+            top: false,
+            bottom: false,
+            left: true,
+            right: !useVerticalNavigation,
+            child: Stack(
+              children: [
+                if (useVerticalNavigation)
+                  Positioned.fill(
+                    right: duoNavigationRailWidth + trailingMargin,
+                    child: pages[_tabIndex],
+                  )
+                else
+                  Positioned.fill(child: pages[_tabIndex]),
+                if (useVerticalNavigation)
+                  Positioned(
+                    top: 0,
+                    right: trailingMargin,
+                    bottom: 0,
+                    width: duoNavigationRailWidth,
+                    child: DuoVerticalNavigationRail(
+                      currentIndex: _tabIndex,
+                      onSelected: _selectTab,
+                    ),
+                  )
+                else
+                  Positioned(
+                    left: 0,
+                    right: 0,
+                    bottom: 0,
+                    child: RhythmBottomNav(
+                      currentIndex: _tabIndex,
+                      onSelected: _selectTab,
+                    ),
+                  ),
+              ],
             ),
-          ],
-        ),
+          );
+        },
       ),
     );
   }
@@ -1278,9 +1363,19 @@ class ScreenScaffold extends StatelessWidget {
           showActions: showHeaderActions,
         ),
         Expanded(
-          child: SingleChildScrollView(
-            padding: EdgeInsets.fromLTRB(20, 24, 20, 96 + bottomInset),
-            child: child,
+          child: ValueListenableBuilder<bool>(
+            valueListenable: duoVerticalNavigationActive,
+            builder: (context, hasVerticalNavigation, _) {
+              return SingleChildScrollView(
+                padding: EdgeInsets.fromLTRB(
+                  20,
+                  hasVerticalNavigation ? 8 : 24,
+                  20,
+                  (hasVerticalNavigation ? 20 : 96) + bottomInset,
+                ),
+                child: child,
+              );
+            },
           ),
         ),
       ],
@@ -1454,6 +1549,17 @@ class _HomePageState extends State<HomePage> {
 
   @override
   Widget build(BuildContext context) {
+    return ValueListenableBuilder<bool>(
+      valueListenable: duoClosedPostureActive,
+      builder: (context, isDuoFolded, _) =>
+          _buildHomeContent(context, compactDuoLayout: isDuoFolded),
+    );
+  }
+
+  Widget _buildHomeContent(
+    BuildContext context, {
+    required bool compactDuoLayout,
+  }) {
     final now = DateTime.now();
     final today = DateTime(now.year, now.month, now.day);
     final todayRecords = widget.records
@@ -1482,7 +1588,7 @@ class _HomePageState extends State<HomePage> {
           Container(
             key: const Key('daily-goal-card'),
             width: double.infinity,
-            padding: const EdgeInsets.all(24),
+            padding: EdgeInsets.all(compactDuoLayout ? 14 : 24),
             decoration: BoxDecoration(
               color: AppColors.text,
               borderRadius: BorderRadius.circular(18),
@@ -1503,7 +1609,7 @@ class _HomePageState extends State<HomePage> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 SizedBox(
-                  height: 17,
+                  height: compactDuoLayout ? 16 : 17,
                   child: Text(
                     appLocalized(context, '今日目标'),
                     style: TextStyle(
@@ -1513,31 +1619,34 @@ class _HomePageState extends State<HomePage> {
                     ),
                   ),
                 ),
-                const SizedBox(height: 10),
+                SizedBox(height: compactDuoLayout ? 2 : 10),
                 Text(
                   appLocalized(context, '完成 ${formatInteger(_dailyGoal)} 次跳绳'),
-                  style: const TextStyle(
+                  style: TextStyle(
                     color: Colors.white,
-                    fontSize: 28,
-                    height: 1.2,
+                    fontSize: compactDuoLayout ? 20 : 28,
+                    height: compactDuoLayout ? 1.15 : 1.2,
                     fontWeight: FontWeight.w800,
                   ),
                 ),
-                const SizedBox(height: 24),
+                SizedBox(height: compactDuoLayout ? 8 : 24),
                 LinearProgressIndicator(
                   value: goalProgress,
-                  minHeight: 8,
+                  minHeight: compactDuoLayout ? 6 : 8,
                   color: AppColors.orange,
                   backgroundColor: Colors.white24,
                   borderRadius: BorderRadius.all(Radius.circular(99)),
                 ),
-                const SizedBox(height: 18),
+                SizedBox(height: compactDuoLayout ? 8 : 18),
                 Row(
                   children: [
                     Expanded(
                       child: Text(
                         appLocalized(context, '已完成 $todayJumps 次'),
-                        style: TextStyle(color: Colors.white70, fontSize: 14),
+                        style: TextStyle(
+                          color: Colors.white70,
+                          fontSize: compactDuoLayout ? 12 : 14,
+                        ),
                       ),
                     ),
                     FilledButton.icon(
@@ -1548,12 +1657,15 @@ class _HomePageState extends State<HomePage> {
                       style: FilledButton.styleFrom(
                         backgroundColor: AppColors.orange,
                         foregroundColor: Colors.white,
-                        fixedSize: const Size.fromHeight(48),
+                        fixedSize: Size.fromHeight(compactDuoLayout ? 36 : 48),
                         shape: RoundedRectangleBorder(
                           borderRadius: BorderRadius.circular(8),
                         ),
                       ),
-                      icon: const Icon(Icons.videocam_rounded),
+                      icon: Icon(
+                        Icons.videocam_rounded,
+                        size: compactDuoLayout ? 18 : 24,
+                      ),
                       label: Text(appLocalized(context, '开始跳绳')),
                     ),
                   ],
@@ -1561,10 +1673,11 @@ class _HomePageState extends State<HomePage> {
               ],
             ),
           ),
-          const SizedBox(height: 18),
-          const SectionTitle('定时定数'),
-          const SizedBox(height: 12),
+          SizedBox(height: compactDuoLayout ? 8 : 18),
+          SectionTitle('定时定数', size: compactDuoLayout ? 20 : 24),
+          SizedBox(height: compactDuoLayout ? 8 : 12),
           _CompetitiveStartPanel(
+            compactDuoLayout: compactDuoLayout,
             onStart: widget.onStart,
             onOpenMotionGame: widget.onOpenMotionGame,
             onOpenPacDotGame: widget.onOpenPacDotGame,
@@ -1621,11 +1734,13 @@ class _HomePageState extends State<HomePage> {
 
 class _CompetitiveStartPanel extends StatefulWidget {
   const _CompetitiveStartPanel({
+    required this.compactDuoLayout,
     required this.onStart,
     this.onOpenMotionGame,
     this.onOpenPacDotGame,
   });
 
+  final bool compactDuoLayout;
   final ValueChanged<JumpSessionPlan> onStart;
   final VoidCallback? onOpenMotionGame;
   final VoidCallback? onOpenPacDotGame;
@@ -1901,16 +2016,22 @@ class _CompetitiveStartPanelState extends State<_CompetitiveStartPanel> {
 
     return AppCard(
       radius: 22,
-      padding: const EdgeInsets.fromLTRB(16, 16, 16, 18),
+      padding: EdgeInsets.fromLTRB(
+        16,
+        widget.compactDuoLayout ? 8 : 16,
+        16,
+        widget.compactDuoLayout ? 8 : 18,
+      ),
       child: Column(
         children: [
           _CompetitiveModeSegmentedTab(
             key: const Key('competitive-mode-row'),
+            height: widget.compactDuoLayout ? 42 : 52,
             normalSelected: !_isMotionGameSelected,
             onNormalTap: () => setState(() => _isMotionGameSelected = false),
             onMotionTap: () => setState(() => _isMotionGameSelected = true),
           ),
-          const SizedBox(height: 18),
+          SizedBox(height: widget.compactDuoLayout ? 6 : 18),
           if (_isMotionGameSelected)
             _buildMotionGameContent()
           else ...[
@@ -1929,6 +2050,7 @@ class _CompetitiveStartPanelState extends State<_CompetitiveStartPanel> {
                           'training-mode-${item.mode.name}'
                           '${_mode == item.mode ? '-selected' : ''}',
                         ),
+                        compact: widget.compactDuoLayout,
                         label: item.label,
                         icon: item.icon,
                         selected: _mode == item.mode,
@@ -1938,21 +2060,22 @@ class _CompetitiveStartPanelState extends State<_CompetitiveStartPanel> {
                   ),
               ],
             ),
-            const SizedBox(height: 18),
+            SizedBox(height: widget.compactDuoLayout ? 8 : 18),
             Row(
               children: [
                 _CircularAdjustButton(
                   key: const Key('training-adjust-decrease'),
                   icon: Icons.remove_rounded,
+                  compact: widget.compactDuoLayout,
                   onPressed: _canAdjust ? () => _adjust(-1) : null,
                 ),
                 Expanded(
                   child: SizedBox(
-                    height: 136,
+                    height: widget.compactDuoLayout ? 100 : 136,
                     child: Column(
                       children: [
                         SizedBox(
-                          height: 58,
+                          height: widget.compactDuoLayout ? 42 : 58,
                           child: AnimatedSwitcher(
                             duration: const Duration(milliseconds: 180),
                             layoutBuilder: (currentChild, previousChildren) {
@@ -1984,17 +2107,17 @@ class _CompetitiveStartPanelState extends State<_CompetitiveStartPanel> {
                             ),
                           ),
                         ),
-                        const SizedBox(height: 14),
+                        SizedBox(height: widget.compactDuoLayout ? 6 : 14),
                         Text(
                           appLocalized(context, _targetHint),
                           style: TextStyle(
                             color: AppColors.muted.withValues(alpha: 0.8),
-                            fontSize: 14,
+                            fontSize: widget.compactDuoLayout ? 12 : 14,
                             fontWeight: FontWeight.w600,
                           ),
                         ),
                         if (_mode != JumpTrainingMode.free) ...[
-                          const SizedBox(height: 8),
+                          SizedBox(height: widget.compactDuoLayout ? 2 : 8),
                           OutlinedButton.icon(
                             key: const Key('training-rest-repeat-button'),
                             onPressed: _showTrainingSettings,
@@ -2008,7 +2131,10 @@ class _CompetitiveStartPanelState extends State<_CompetitiveStartPanel> {
                                 horizontal: 12,
                                 vertical: 6,
                               ),
-                              minimumSize: const Size(0, 36),
+                              minimumSize: Size(
+                                0,
+                                widget.compactDuoLayout ? 28 : 36,
+                              ),
                               tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                               shape: const StadiumBorder(),
                               textStyle: const TextStyle(
@@ -2025,6 +2151,7 @@ class _CompetitiveStartPanelState extends State<_CompetitiveStartPanel> {
                 _CircularAdjustButton(
                   key: const Key('training-adjust-increase'),
                   icon: Icons.add_rounded,
+                  compact: widget.compactDuoLayout,
                   onPressed: _canAdjust ? () => _adjust(1) : null,
                 ),
               ],
@@ -2040,13 +2167,14 @@ class _CompetitiveStartPanelState extends State<_CompetitiveStartPanel> {
                 tapTargetSize: MaterialTapTargetSize.shrinkWrap,
               ),
               child: Container(
-                width: 116,
-                height: 116,
+                width: widget.compactDuoLayout ? 96 : 116,
+                height: widget.compactDuoLayout ? 96 : 116,
                 decoration: BoxDecoration(shape: BoxShape.circle),
                 child: Center(
                   child: Container(
-                    width: 104,
-                    height: 104,
+                    key: const Key('home-start-button-circle'),
+                    width: widget.compactDuoLayout ? 90 : 104,
+                    height: widget.compactDuoLayout ? 90 : 104,
                     decoration: BoxDecoration(
                       color: AppColors.orange,
                       shape: BoxShape.circle,
@@ -2058,12 +2186,16 @@ class _CompetitiveStartPanelState extends State<_CompetitiveStartPanel> {
                     child: Column(
                       mainAxisAlignment: MainAxisAlignment.center,
                       children: [
-                        Icon(Icons.play_arrow_rounded, size: 40),
-                        SizedBox(height: 2),
+                        Icon(
+                          Icons.play_arrow_rounded,
+                          size: widget.compactDuoLayout ? 32 : 40,
+                        ),
+                        SizedBox(height: widget.compactDuoLayout ? 3 : 2),
                         Text(
                           appLocalized(context, '开始跳绳'),
                           style: TextStyle(
-                            fontSize: 18,
+                            fontSize: widget.compactDuoLayout ? 16 : 18,
+                            height: widget.compactDuoLayout ? 1.1 : null,
                             fontWeight: FontWeight.w800,
                           ),
                         ),
@@ -2083,12 +2215,14 @@ class _CompetitiveStartPanelState extends State<_CompetitiveStartPanel> {
 class _JumpModeTab extends StatelessWidget {
   const _JumpModeTab({
     super.key,
+    required this.compact,
     required this.label,
     required this.icon,
     required this.selected,
     required this.onTap,
   });
 
+  final bool compact;
   final String label;
   final IconData icon;
   final bool selected;
@@ -2100,8 +2234,8 @@ class _JumpModeTab extends StatelessWidget {
       onTap: onTap,
       child: AnimatedContainer(
         duration: const Duration(milliseconds: 180),
-        height: 58,
-        padding: const EdgeInsets.symmetric(vertical: 8),
+        height: compact ? 44 : 58,
+        padding: EdgeInsets.symmetric(vertical: compact ? 4 : 8),
         decoration: BoxDecoration(
           borderRadius: BorderRadius.circular(10),
           color: selected
@@ -2144,7 +2278,7 @@ class _JumpModeTab extends StatelessWidget {
                   ),
                 ),
               ),
-              const SizedBox(height: 7),
+              SizedBox(height: compact ? 4 : 7),
               AnimatedOpacity(
                 duration: const Duration(milliseconds: 180),
                 opacity: selected ? 1 : 0,
@@ -2170,17 +2304,19 @@ class _CompetitiveModeSegmentedTab extends StatelessWidget {
     required this.normalSelected,
     required this.onNormalTap,
     required this.onMotionTap,
+    this.height = 52,
     super.key,
   });
 
   final bool normalSelected;
   final VoidCallback onNormalTap;
   final VoidCallback onMotionTap;
+  final double height;
 
   @override
   Widget build(BuildContext context) {
     return Container(
-      height: 52,
+      height: height,
       padding: const EdgeInsets.all(4),
       decoration: BoxDecoration(
         color: AppColors.softPanel,
@@ -2368,11 +2504,13 @@ class _MotionGameChoiceCard extends StatelessWidget {
 class _CircularAdjustButton extends StatelessWidget {
   const _CircularAdjustButton({
     required this.icon,
+    this.compact = false,
     required this.onPressed,
     super.key,
   });
 
   final IconData icon;
+  final bool compact;
   final VoidCallback? onPressed;
 
   @override
@@ -2380,12 +2518,12 @@ class _CircularAdjustButton extends StatelessWidget {
     return IconButton(
       onPressed: onPressed,
       style: IconButton.styleFrom(
-        fixedSize: const Size(52, 52),
+        fixedSize: Size.square(compact ? 44 : 52),
         backgroundColor: AppColors.softPanel,
         foregroundColor: AppColors.muted,
         shape: const CircleBorder(),
       ),
-      icon: Icon(icon, size: 26),
+      icon: Icon(icon, size: compact ? 22 : 26),
     );
   }
 }
@@ -2462,6 +2600,7 @@ class RecordingSessionState {
     required this.status,
     required this.elapsed,
     required this.jumpState,
+    this.poseOverlay,
     this.videoPath,
     this.errorMessage,
   });
@@ -2470,12 +2609,14 @@ class RecordingSessionState {
     : status = RecordingStatus.idle,
       elapsed = Duration.zero,
       jumpState = const JumpCounterState.initial(),
+      poseOverlay = null,
       videoPath = null,
       errorMessage = null;
 
   final RecordingStatus status;
   final Duration elapsed;
   final JumpCounterState jumpState;
+  final PoseOverlayData? poseOverlay;
   final String? videoPath;
   final String? errorMessage;
 
@@ -2483,6 +2624,8 @@ class RecordingSessionState {
     RecordingStatus? status,
     Duration? elapsed,
     JumpCounterState? jumpState,
+    PoseOverlayData? poseOverlay,
+    bool clearPoseOverlay = false,
     String? videoPath,
     String? errorMessage,
   }) {
@@ -2490,10 +2633,25 @@ class RecordingSessionState {
       status: status ?? this.status,
       elapsed: elapsed ?? this.elapsed,
       jumpState: jumpState ?? this.jumpState,
+      poseOverlay: clearPoseOverlay ? null : poseOverlay ?? this.poseOverlay,
       videoPath: videoPath ?? this.videoPath,
       errorMessage: errorMessage ?? this.errorMessage,
     );
   }
+}
+
+class PoseOverlayData {
+  PoseOverlayData({
+    required Map<PoseLandmarkType, Offset> landmarks,
+    Map<PoseLandmarkType, double> opacities = const {},
+  }) : landmarks = Map<PoseLandmarkType, Offset>.unmodifiable(landmarks),
+       opacities = Map<PoseLandmarkType, double>.unmodifiable(opacities);
+
+  /// Landmark coordinates normalized to the camera frame, in the range 0–1.
+  final Map<PoseLandmarkType, Offset> landmarks;
+  final Map<PoseLandmarkType, double> opacities;
+
+  double opacityFor(PoseLandmarkType type) => opacities[type] ?? 1;
 }
 
 abstract class RecordingSession extends ValueNotifier<RecordingSessionState> {
@@ -2515,7 +2673,7 @@ abstract class RecordingSession extends ValueNotifier<RecordingSessionState> {
 
   Future<void> close();
 
-  Widget buildPreview();
+  Widget buildPreview({bool showPoseOverlay = true});
 }
 
 class CameraPoseRecordingSession extends RecordingSession {
@@ -2529,6 +2687,31 @@ class CameraPoseRecordingSession extends RecordingSession {
       super(const RecordingSessionState.idle());
 
   final JumpCounter _counter = JumpCounter(requireFullBodyForCounting: true);
+  final UnifiedJumpCounter _unifiedCounter = UnifiedJumpCounter();
+  final UnifiedJumpCounter _visualRawCounter = UnifiedJumpCounter();
+  final VisualStillnessGate _visualStillness = VisualStillnessGate();
+  final _alternatingFrames = AlternatingFrameBuffer<CameraPoseFrame>();
+  final _visualHops = VisualHopTracker();
+  bool _visualStillnessFailed = false;
+  String? _lastVisualStillnessPolicy;
+  final BackgroundMotionShadow _backgroundShadow = BackgroundMotionShadow();
+  final List<String> _backgroundShadowRows = [];
+  bool? _lastBackgroundBlocked;
+  int _lastShadowSequence = 0;
+  int _lastShadowCount = 0;
+  bool _backgroundShadowFailed = false;
+  bool _backgroundShadowCountingEnabled = false;
+  Duration? _lastBackgroundShadowDiagnosticAt;
+  Duration? _lastBackgroundShadowMissingAt;
+  int _lastUnifiedSequence = -1;
+  int _lastBilateralRevision = -1;
+  Duration? _lastUnifiedDiagnosticAt;
+  static const bool _useLegacyJumpCounter = bool.fromEnvironment(
+    'USE_LEGACY_JUMP_COUNTER',
+    defaultValue: false,
+  );
+  JumpCounterState get _activeJumpState =>
+      _useLegacyJumpCounter ? _counter.state : _unifiedCounter.state;
   final ExerciseCounter _jumpingJackCounter = ExerciseCounter(
     ExerciseMotion.jumpingJack,
   );
@@ -2541,8 +2724,13 @@ class CameraPoseRecordingSession extends RecordingSession {
   String _actionTitle = '跳绳';
   int _completedActionCount = 0;
   final PoseDetector _poseDetector;
+  PoseDetector? _baseDetector;
+  var _poseBudget = PoseInferenceBudget();
+  final PoseOverlaySmoother _poseOverlaySmoother = PoseOverlaySmoother();
   final MotionStabilityService _motionService = MotionStabilityService();
   final AudioPlayer _jumpSoundPlayer = AudioPlayer();
+  Future<void>? _jumpSoundReady;
+  int _feedbackRequest = 0;
   final AudioPlayer _backgroundMusicPlayer = AudioPlayer();
 
   static const double _jumpFeedbackVolume = 0.72;
@@ -2563,6 +2751,7 @@ class CameraPoseRecordingSession extends RecordingSession {
   Stopwatch? _frameClock;
   CameraPoseFrame? _pendingPoseFrame;
   int _frameGeneration = 0;
+  int _lastPerformanceBucket = -1;
   int _framesReceived = 0;
   int _framesOverwritten = 0;
   int _framesProcessed = 0;
@@ -2575,12 +2764,20 @@ class CameraPoseRecordingSession extends RecordingSession {
   bool _isProcessingFrame = false;
   bool _isStopping = false;
   bool _isDisposed = false;
+  Future<void>? _stopFuture;
   Future<void>? _cameraSwitchFuture;
 
   @override
   Future<void> initialize() async {
     if (_isDisposed) return;
 
+    debugPrint(
+      '[JumpDiagConfig] version=20261223-per-event1 enabled=$_jumpDiagnosticLogs '
+      'active=${_useLegacyJumpCounter ? "legacy" : "unified"} '
+      'JumpDecisionAndJumpSamples=legacyShadow UnifiedJump=unified '
+      'backgroundShadow=$_backgroundShadowEnabled '
+      'debug=$kDebugMode profile=$kProfileMode release=$kReleaseMode',
+    );
     value = value.copyWith(status: RecordingStatus.initializing);
 
     try {
@@ -2615,9 +2812,18 @@ class CameraPoseRecordingSession extends RecordingSession {
       _controller = controller;
 
       _counter.reset();
+      _unifiedCounter.reset();
+      _visualRawCounter.reset();
+      _visualStillness.reset();
+      _visualStillnessFailed = false;
+      _backgroundShadow.reset();
       _resetExerciseCounters();
       _completedActionCount = 0;
       _counter.setCountingEnabled(false);
+      _unifiedCounter.setCountingEnabled(false);
+      _visualRawCounter.setCountingEnabled(false);
+      _backgroundShadow.setCountingEnabled(false);
+      _backgroundShadowCountingEnabled = false;
       await _motionService.start(_handleMotionState);
       await controller.initialize();
       _frameClock = Stopwatch()..start();
@@ -2627,7 +2833,7 @@ class CameraPoseRecordingSession extends RecordingSession {
       value = value.copyWith(
         status: RecordingStatus.ready,
         elapsed: Duration.zero,
-        jumpState: _counter.state,
+        jumpState: _activeJumpState,
       );
     } catch (error) {
       value = value.copyWith(
@@ -2652,24 +2858,32 @@ class CameraPoseRecordingSession extends RecordingSession {
         await controller.stopImageStream();
       }
       _counter.reset();
+      _unifiedCounter.reset();
+      _visualRawCounter.reset();
+      _backgroundShadow.reset();
       _resetExerciseCounters();
       _completedActionCount = 0;
       _counter.setCountingEnabled(false);
+      _unifiedCounter.setCountingEnabled(false);
+      _visualRawCounter.setCountingEnabled(false);
+      _backgroundShadow.setCountingEnabled(false);
+      _backgroundShadowCountingEnabled = false;
       _resetPoseFramePipeline(restartClock: true);
       await controller.startVideoRecording(onAvailable: _processFrame);
       await _startBackgroundMusic();
+      _jumpSoundReady = _prepareJumpSound();
 
       _startedAt = DateTime.now();
-      _timer?.cancel();
-      _timer = Timer.periodic(const Duration(seconds: 1), (_) {
-        final startedAt = _startedAt;
-        if (startedAt == null || _isDisposed) return;
-        value = value.copyWith(elapsed: DateTime.now().difference(startedAt));
-      });
+      debugPrint(
+        '[RecordingSync] phase=started wall=${_startedAt!.toIso8601String()} '
+        'captureMs=${_frameClock?.elapsedMilliseconds ?? -1} '
+        'note=log_capture_clock_not_source_video_clock',
+      );
+      _startElapsedTimer();
       value = value.copyWith(
         status: RecordingStatus.recording,
         elapsed: Duration.zero,
-        jumpState: _counter.state,
+        jumpState: _activeJumpState,
       );
     } catch (error) {
       value = value.copyWith(
@@ -2680,9 +2894,21 @@ class CameraPoseRecordingSession extends RecordingSession {
   }
 
   @override
-  Future<void> stop() async {
+  Future<void> stop() => _stopFuture ??= _stopSession();
+
+  Future<void> _stopSession() async {
     if (_isStopping) return;
     _isStopping = true;
+    final stopFrameMs = _frameClock?.elapsed.inMilliseconds;
+    if (kDebugMode) {
+      debugPrint(
+        '[RecordingStop] phase=request wall=${DateTime.now().toIso8601String()} '
+        'captureMs=${stopFrameMs ?? "-"} jumps=${value.jumpState.totalJumps} '
+        'received=$_framesReceived processed=$_framesProcessed '
+        'overwritten=$_framesOverwritten inFlight=$_inferenceInFlight '
+        'traceSuppressed=${_jumpTraceGate.suppressed}',
+      );
+    }
     _timer?.cancel();
     _stopPoseHealthWatchdog();
     _resetPoseFramePipeline();
@@ -2700,7 +2926,18 @@ class CameraPoseRecordingSession extends RecordingSession {
       }
 
       value = value.copyWith(status: RecordingStatus.finished, videoPath: path);
+      if (kDebugMode) {
+        debugPrint(
+          '[RecordingStop] phase=finished wall=${DateTime.now().toIso8601String()} '
+          'captureMs=${stopFrameMs ?? "-"} jumps=${value.jumpState.totalJumps}',
+        );
+      }
     } catch (error) {
+      if (kDebugMode) {
+        debugPrint(
+          '[RecordingStop] phase=error wall=${DateTime.now().toIso8601String()} error=$error',
+        );
+      }
       value = value.copyWith(
         status: RecordingStatus.failed,
         errorMessage: error.toString(),
@@ -2711,18 +2948,38 @@ class CameraPoseRecordingSession extends RecordingSession {
   @override
   Future<void> setCountingEnabled(bool enabled) async {
     _counter.setCountingEnabled(enabled);
+    _alternatingFrames.reset();
+    _visualHops.reset();
+    _unifiedCounter.setCountingEnabled(enabled);
+    if (_backgroundShadowEnabled) _visualRawCounter.setCountingEnabled(enabled);
+    if (_backgroundShadowEnabled) _backgroundShadow.setCountingEnabled(enabled);
+    _backgroundShadowCountingEnabled = enabled;
     _jumpingJackCounter.setCountingEnabled(enabled);
     _highKneesCounter.setCountingEnabled(enabled);
     _kickbackCounter.setCountingEnabled(enabled);
   }
 
+  void _startElapsedTimer() {
+    _timer?.cancel();
+    _timer = Timer.periodic(const Duration(seconds: 1), (_) {
+      final startedAt = _startedAt;
+      if (startedAt == null || _isDisposed) return;
+      value = value.copyWith(elapsed: DateTime.now().difference(startedAt));
+    });
+  }
+
   @override
   Future<void> setActionTitle(String title) async {
     if (_actionTitle == title) return;
+    _flushBackgroundShadowRows();
     _completedActionCount = value.jumpState.totalJumps;
     _actionTitle = title;
     _activeExerciseCounter?.reset();
     _counter.reset();
+    _unifiedCounter.reset();
+    _visualRawCounter.reset();
+    _visualStillness.reset();
+    _backgroundShadow.reset();
   }
 
   ExerciseCounter? get _activeExerciseCounter => switch (_actionTitle) {
@@ -2780,6 +3037,8 @@ class CameraPoseRecordingSession extends RecordingSession {
 
     final nextIndex = (_cameraIndex + 1) % _cameras.length;
     final nextCamera = _cameras[nextIndex];
+    _poseOverlaySmoother.reset();
+    value = value.copyWith(clearPoseOverlay: true);
 
     try {
       // Use the camera plugin's native input switch. No zoom or focus API is
@@ -2792,6 +3051,16 @@ class CameraPoseRecordingSession extends RecordingSession {
         await controller.stopImageStream();
       }
       await controller.setDescription(nextCamera);
+      _backgroundShadow.resetTracking();
+      if (_backgroundShadowEnabled) {
+        _flushBackgroundShadowRows();
+        debugPrint(
+          '[BackgroundShadowReset] reason=camera_switch '
+          'generation=$_frameGeneration '
+          'ts=${_frameClock?.elapsedMilliseconds ?? -1}',
+        );
+      }
+      _visualStillness.reset();
       if (wasStreamingImages) {
         await controller.startImageStream(_processFrame);
       }
@@ -2805,7 +3074,7 @@ class CameraPoseRecordingSession extends RecordingSession {
   }
 
   @override
-  Widget buildPreview() {
+  Widget buildPreview({bool showPoseOverlay = true}) {
     final controller = _controller;
     if (controller == null || !controller.value.isInitialized) {
       return const ColoredBox(color: Color(0xff07090a));
@@ -2840,7 +3109,19 @@ class CameraPoseRecordingSession extends RecordingSession {
               child: SizedBox(
                 width: previewWidth,
                 height: previewHeight,
-                child: buildNonMirroredCameraPreview(controller),
+                child: Stack(
+                  fit: StackFit.expand,
+                  children: [
+                    buildNonMirroredCameraPreview(controller),
+                    PoseOverlayLayer(
+                      show: showPoseOverlay,
+                      poseOverlay: value.poseOverlay,
+                      mirrorX:
+                          controller.description.lensDirection ==
+                          CameraLensDirection.front,
+                    ),
+                  ],
+                ),
               ),
             ),
           ),
@@ -2871,6 +3152,43 @@ class CameraPoseRecordingSession extends RecordingSession {
       timestamp: _frameClock?.elapsed ?? Duration.zero,
       generation: _frameGeneration,
     );
+    if (_actionTitle == '跳绳' &&
+        !_useLegacyJumpCounter &&
+        _unifiedCounter.wantsVisualHops &&
+        image.planes.isNotEmpty &&
+        image.format.group == ImageFormatGroup.bgra8888) {
+      final plane = image.planes.first;
+      _visualHops.capture(
+        frame.timestamp,
+        plane.bytes,
+        image.width,
+        image.height,
+        plane.bytesPerRow,
+      );
+    }
+    final region = _unifiedCounter.alternatingRegion;
+    if (region != null &&
+        _actionTitle == '跳绳' &&
+        !_useLegacyJumpCounter &&
+        !_visualStillnessFailed &&
+        !_backgroundShadowFailed &&
+        image.format.group == ImageFormatGroup.bgra8888 &&
+        image.planes.isNotEmpty) {
+      final plane = image.planes.first;
+      _alternatingFrames.observe(
+        frame,
+        frame.timestamp,
+        plane.bytes,
+        image.width,
+        image.height,
+        plane.bytesPerRow,
+        region.x,
+        region.feet,
+        region.span,
+      );
+    } else {
+      _alternatingFrames.reset();
+    }
     _framesReceived++;
     final overwritten = _pendingPoseFrame != null;
     if (overwritten) _framesOverwritten++;
@@ -2886,7 +3204,7 @@ class CameraPoseRecordingSession extends RecordingSession {
     DateTime timestamp, {
     required bool overwritten,
   }) {
-    if (!kDebugMode) return;
+    if (!kDebugMode || !_verbosePoseLogs) return;
     final previous = _lastIngressLogAt;
     if (previous != null &&
         timestamp.difference(previous) < const Duration(milliseconds: 500)) {
@@ -2919,7 +3237,7 @@ class CameraPoseRecordingSession extends RecordingSession {
   }
 
   void _logPoseHealth() {
-    if (!kDebugMode || _isDisposed || _isStopping) return;
+    if (!_jumpDiagnosticLogs || _isDisposed || _isStopping) return;
     final status = value.status;
     if (status != RecordingStatus.ready &&
         status != RecordingStatus.recording) {
@@ -2936,6 +3254,7 @@ class CameraPoseRecordingSession extends RecordingSession {
       'lastIngressAgo=${_wallClockAge(now, _lastIngressAt)} '
       'lastInferenceBeginAgo=${_wallClockAge(now, _lastInferenceBeginAt)} '
       'lastInferenceEndAgo=${_wallClockAge(now, _lastInferenceEndAt)} '
+      'counter=${_activeExerciseCounter == null ? "jump" : "exercise"} '
       'lastReject=${_lastInputRejectReason ?? '-'} '
       'cameraStreaming=${_controller?.value.isStreamingImages ?? false} '
       'videoRecording=${_controller?.value.isRecordingVideo ?? false}',
@@ -2956,6 +3275,27 @@ class CameraPoseRecordingSession extends RecordingSession {
         final frame = _pendingPoseFrame;
         _pendingPoseFrame = null;
         if (frame == null) break;
+        final extra = _alternatingFrames.take(frame.timestamp);
+        for (final key in extra) {
+          if (_isStopping ||
+              _isDisposed ||
+              key.generation != _frameGeneration ||
+              _unifiedCounter.alternatingRegion == null ||
+              _backgroundShadowFailed ||
+              _visualStillnessFailed) {
+            break;
+          }
+          _framesProcessed++;
+          if (_framesOverwritten > 0) _framesOverwritten--;
+          await _processPoseFrame(key);
+        }
+        if (_isStopping ||
+            _isDisposed ||
+            frame.generation != _frameGeneration) {
+          break;
+        }
+        // Avoid another recovery batch if inference itself stays overloaded.
+        if (extra.isNotEmpty) _alternatingFrames.reset();
         _framesProcessed++;
         await _processPoseFrame(frame);
       }
@@ -2971,6 +3311,7 @@ class CameraPoseRecordingSession extends RecordingSession {
 
   Future<void> _processPoseFrame(CameraPoseFrame frame) async {
     final image = frame.image;
+    final receivedAtStart = _framesReceived;
     final inferenceStartedAt = DateTime.now();
     final inferenceClock = Stopwatch()..start();
     var inferenceSlotReleased = false;
@@ -2985,6 +3326,10 @@ class CameraPoseRecordingSession extends RecordingSession {
     try {
       final inputImage = _inputImageFromCameraImage(image);
       if (inputImage == null) {
+        _poseOverlaySmoother.reset();
+        if (value.poseOverlay != null) {
+          value = value.copyWith(clearPoseOverlay: true);
+        }
         inferenceClock.stop();
         _inferenceInFlight = math.max(0, _inferenceInFlight - 1);
         inferenceSlotReleased = true;
@@ -2997,26 +3342,63 @@ class CameraPoseRecordingSession extends RecordingSession {
         return;
       }
 
-      final poses = await _poseDetector.processImage(inputImage);
+      final budget = _poseBudget;
+      final useBase = _actionTitle == '跳绳' && budget.useBase;
+      final detector = useBase
+          ? (_baseDetector ??= PoseDetector(options: PoseDetectorOptions()))
+          : _poseDetector;
+      final List<Pose> poses;
+      try {
+        poses = await detector.processImage(inputImage);
+      } catch (_) {
+        if (useBase) budget.rejectBase();
+        rethrow;
+      }
+      if (_isStopping || _isDisposed || frame.generation != _frameGeneration) {
+        return;
+      }
       inferenceClock.stop();
       _inferenceInFlight = math.max(0, _inferenceInFlight - 1);
       inferenceSlotReleased = true;
       _inferenceCompleted++;
+      if (_actionTitle == '跳绳') {
+        budget.observe(frame.timestamp, inferenceClock.elapsed);
+        if (kDebugMode && !useBase && budget.useBase) {
+          debugPrint(
+            '[PosePerformance] switch=base ts=${frame.timestamp.inMilliseconds} '
+            'fps=${budget.fps.toStringAsFixed(1)} meanMs=${budget.meanMs}',
+          );
+        }
+      }
+      if (kDebugMode &&
+          frame.timestamp.inSeconds ~/ 10 != _lastPerformanceBucket) {
+        _lastPerformanceBucket = frame.timestamp.inSeconds ~/ 10;
+        debugPrint(
+          '[PosePerformance] ts=${frame.timestamp.inMilliseconds} '
+          'model=${detector.options.model.name} fps=${budget.fps.toStringAsFixed(1)} '
+          'meanMs=${budget.meanMs} thermal=${_motionService.thermalState} received=$_framesReceived '
+          'processed=$_framesProcessed overwritten=$_framesOverwritten',
+        );
+      }
       _lastInferenceEndAt = DateTime.now();
       _logPoseInferenceBoundary(
         phase: 'end',
+        reason: kDebugMode && inferenceClock.elapsedMilliseconds >= 180
+            ? 'ingressDuringInference=${_framesReceived - receivedAtStart} '
+                  'pending=${_pendingPoseFrame != null} model=${detector.options.model.name} '
+                  'thermal=${_motionService.thermalState}'
+            : null,
         frame: frame,
         elapsed: inferenceClock.elapsed,
         poses: poses.length,
       );
-      // Pose inference is asynchronous. The stop action or a new recording
-      // session can begin while this frame is in flight; never feed that late
-      // frame into the counter.
-      if (_isStopping || _isDisposed || frame.generation != _frameGeneration) {
-        return;
-      }
       final currentTimestamp = _frameClock?.elapsed ?? frame.timestamp;
       final captureAge = currentTimestamp - frame.timestamp;
+      final poseOverlay = _poseOverlayFromPoses(
+        poses,
+        image.width,
+        image.height,
+      );
       final sample = _sampleFromPoses(
         poses,
         image.width,
@@ -3025,12 +3407,27 @@ class CameraPoseRecordingSession extends RecordingSession {
       );
       if (sample == null) {
         final active = _activeExerciseCounter;
-        active == null ? _counter.invalidatePose() : active.invalidatePose();
-        final rawState = active?.state ?? _counter.state;
+        if (active == null) {
+          _counter.invalidatePose();
+          _unifiedCounter.invalidatePose();
+          _visualStillness.reset();
+          if (_backgroundShadowEnabled) {
+            _visualRawCounter.invalidatePose();
+            _backgroundShadow.invalidatePose();
+            _logBackgroundShadowMissing(frame.timestamp);
+          }
+        } else {
+          active.invalidatePose();
+        }
+        final rawState = active?.state ?? _activeJumpState;
+        final renderedPoseOverlay = _smoothPoseOverlay(
+          poseOverlay,
+          frame.timestamp,
+        );
         _logPoseDiagnostics(
           poses,
           null,
-          rawState,
+          active?.state ?? _counter.state,
           counter: _counter,
           frameTimestamp: frame.timestamp,
           imageWidth: image.width,
@@ -3042,23 +3439,91 @@ class CameraPoseRecordingSession extends RecordingSession {
           jumpState: rawState.copyWith(
             totalJumps: _completedActionCount + rawState.totalJumps,
           ),
+          poseOverlay: renderedPoseOverlay,
+          clearPoseOverlay: renderedPoseOverlay == null,
         );
         return;
       }
 
       final active = _activeExerciseCounter;
-      final rawState = active?.update(sample) ?? _counter.update(sample);
+      final JumpCounterState rawState;
+      if (active == null) {
+        if (_useLegacyJumpCounter || _jumpDiagnosticLogs) {
+          _counter.update(sample);
+        }
+        if (_backgroundShadowEnabled) _visualRawCounter.update(sample);
+        var visualBlocked = false;
+        final visualClock = Stopwatch()..start();
+        if (!_visualStillnessFailed) {
+          try {
+            final plane = image.planes.first;
+            visualBlocked = _visualStillness.update(
+              bgra: plane.bytes,
+              width: image.width,
+              height: image.height,
+              bytesPerRow: plane.bytesPerRow,
+              sample: sample,
+            );
+          } catch (error, stack) {
+            _visualStillnessFailed = true;
+            _visualStillness.reset();
+            debugPrint(
+              '[VisualStillnessError] ts=${frame.timestamp.inMilliseconds} '
+              'error=$error stack=$stack',
+            );
+          }
+        }
+        visualClock.stop();
+        _updateWithSceneMotion(
+          frame,
+          sample,
+          inferenceClock.elapsed,
+          visualBlocked: visualBlocked,
+          visualTime: visualClock.elapsed,
+        );
+        rawState = _activeJumpState;
+        final lastUnifiedLog = _lastUnifiedDiagnosticAt;
+        final unifiedLogDue =
+            lastUnifiedLog == null ||
+            frame.timestamp < lastUnifiedLog ||
+            frame.timestamp - lastUnifiedLog >=
+                const Duration(milliseconds: 500);
+        if (_jumpDiagnosticLogs &&
+            (_lastUnifiedSequence != _unifiedCounter.sequence ||
+                _lastBilateralRevision != _unifiedCounter.bilateralRevision ||
+                unifiedLogDue)) {
+          _lastUnifiedSequence = _unifiedCounter.sequence;
+          _lastBilateralRevision = _unifiedCounter.bilateralRevision;
+          _lastUnifiedDiagnosticAt = frame.timestamp;
+          debugPrint(
+            '[UnifiedJump] ts=${frame.timestamp.inMilliseconds} '
+            'active=${_useLegacyJumpCounter ? "legacy" : "unified"} '
+            'legacyCount=${_counter.state.totalJumps} '
+            '${_unifiedCounter.diagnostics}',
+          );
+        }
+      } else {
+        rawState = active.update(sample);
+      }
       final jumpState = rawState.copyWith(
         totalJumps: _completedActionCount + rawState.totalJumps,
       );
-      final previousJumps = value.jumpState.totalJumps;
-      if (jumpState.totalJumps > previousJumps) {
-        unawaited(_playJumpSound());
-      }
+      final renderedPoseOverlay = _smoothPoseOverlay(
+        poseOverlay,
+        frame.timestamp,
+      );
+      final counted = jumpState.totalJumps > value.jumpState.totalJumps;
+      // Publish the confirmed count before dispatching audio or diagnostics.
+      value = value.copyWith(
+        jumpState: jumpState,
+        poseOverlay: renderedPoseOverlay,
+        clearPoseOverlay: renderedPoseOverlay == null,
+      );
+      if (counted) unawaited(_playJumpSound());
       _logPoseDiagnostics(
         poses,
         sample,
-        jumpState,
+        active == null ? _counter.state : jumpState,
         counter: _counter,
         frameTimestamp: frame.timestamp,
         imageWidth: image.width,
@@ -3066,8 +3531,10 @@ class CameraPoseRecordingSession extends RecordingSession {
         inferenceLatency: inferenceClock.elapsed,
         captureAge: captureAge.isNegative ? Duration.zero : captureAge,
       );
-      value = value.copyWith(jumpState: jumpState);
     } catch (error) {
+      if (_isStopping || _isDisposed || frame.generation != _frameGeneration) {
+        return;
+      }
       inferenceClock.stop();
       if (!inferenceSlotReleased) {
         _inferenceInFlight = math.max(0, _inferenceInFlight - 1);
@@ -3088,13 +3555,20 @@ class CameraPoseRecordingSession extends RecordingSession {
         );
       }
       final active = _activeExerciseCounter;
-      active == null ? _counter.invalidatePose() : active.invalidatePose();
-      final rawState = active?.state ?? _counter.state;
+      if (active == null) {
+        _counter.invalidatePose();
+        _unifiedCounter.invalidatePose();
+      } else {
+        active.invalidatePose();
+      }
+      final rawState = active?.state ?? _activeJumpState;
       value = value.copyWith(
         jumpState: rawState.copyWith(
           totalJumps: _completedActionCount + rawState.totalJumps,
         ),
+        clearPoseOverlay: true,
       );
+      _poseOverlaySmoother.reset();
     }
   }
 
@@ -3107,9 +3581,15 @@ class CameraPoseRecordingSession extends RecordingSession {
     bool force = false,
   }) {
     if (!kDebugMode) return;
+    final anomaly =
+        force ||
+        phase == 'input_rejected' ||
+        phase == 'error' ||
+        elapsed >= const Duration(milliseconds: 180);
+    if (!_verbosePoseLogs && !anomaly) return;
     final now = DateTime.now();
     final previous = _lastInferenceBoundaryLogAt;
-    if (!force &&
+    if (!anomaly &&
         previous != null &&
         now.difference(previous) < const Duration(milliseconds: 500)) {
       return;
@@ -3129,7 +3609,24 @@ class CameraPoseRecordingSession extends RecordingSession {
   }
 
   void _resetPoseFramePipeline({bool restartClock = false}) {
+    _flushJumpSamples();
+    _flushBackgroundShadowRows();
+    _visualStillness.reset();
+    _visualStillnessFailed = false;
+    _lastVisualStillnessPolicy = null;
+    _backgroundShadow.resetTracking();
+    _lastBackgroundBlocked = null;
+    _lastShadowSequence = 0;
+    _lastShadowCount = 0;
+    _backgroundShadowFailed = false;
+    _lastBackgroundShadowDiagnosticAt = null;
+    _lastBackgroundShadowMissingAt = null;
+    _poseOverlaySmoother.reset();
+    _alternatingFrames.reset();
+    _visualHops.reset();
     _frameGeneration++;
+    _poseBudget = PoseInferenceBudget();
+    _lastPerformanceBucket = -1;
     _pendingPoseFrame = null;
     _frameClock?.stop();
     _frameClock = restartClock ? (Stopwatch()..start()) : null;
@@ -3152,15 +3649,49 @@ class CameraPoseRecordingSession extends RecordingSession {
     _lastLoggedDecision = null;
     _lastLoggedGuarded = null;
     _lastLoggedActivity = null;
+    _jumpTraceGate.reset();
+    _lastLoggedFootCycleSequence = 0;
+    _lastLoggedCandidateSequence = 0;
+    _lastJumpGuardDiagnostic = null;
+    _lastJumpSampleAt = null;
+  }
+
+  Future<void> _prepareJumpSound() async {
+    try {
+      await _jumpSoundPlayer.setReleaseMode(ReleaseMode.stop);
+      if (_isStopping || _isDisposed) return;
+      await _jumpSoundPlayer.setVolume(_jumpFeedbackVolume);
+      if (_isStopping || _isDisposed) return;
+      await _jumpSoundPlayer.setSource(AssetSource(TrainingAudioAssets.jump));
+    } catch (error) {
+      _jumpSoundReady = null;
+      if (kDebugMode) debugPrint('[JumpSound] preload failed: $error');
+    }
   }
 
   Future<void> _playJumpSound() async {
     if (_isStopping || _isDisposed) return;
-    await _jumpSoundPlayer.stop();
-    await _jumpSoundPlayer.play(
-      AssetSource(TrainingAudioAssets.jump),
-      volume: _jumpFeedbackVolume,
-    );
+    final request = ++_feedbackRequest;
+    bool cancelled() =>
+        _isStopping || _isDisposed || request != _feedbackRequest;
+    try {
+      await _jumpSoundReady;
+      if (cancelled()) return;
+      if (_jumpSoundReady == null) {
+        await _jumpSoundPlayer.play(
+          AssetSource(TrainingAudioAssets.jump),
+          volume: _jumpFeedbackVolume,
+        );
+        return;
+      }
+      if (_jumpSoundPlayer.state == PlayerState.playing) {
+        await _jumpSoundPlayer.stop();
+      }
+      if (!cancelled()) await _jumpSoundPlayer.resume();
+    } catch (error) {
+      _jumpSoundReady = null;
+      if (kDebugMode) debugPrint('[JumpSound] playback failed: $error');
+    }
   }
 
   Future<void> _startBackgroundMusic() async {
@@ -3169,6 +3700,216 @@ class CameraPoseRecordingSession extends RecordingSession {
       AssetSource(TrainingAudioAssets.backgroundMusic),
       volume: _backgroundMusicVolume,
     );
+  }
+
+  final JumpTraceGate _jumpTraceGate = JumpTraceGate();
+  int _lastLoggedFootCycleSequence = 0;
+  int _lastLoggedCandidateSequence = 0;
+  String? _lastJumpGuardDiagnostic;
+  final List<String> _jumpSamples = [];
+  Duration? _lastJumpSampleAt;
+
+  void _flushJumpSamples() {
+    if (_jumpSamples.isEmpty) return;
+    debugPrint(
+      '[JumpSamples] columns=ts,dt,count,lf,rf,la,ra,lk,rk,hip,head,shoulder,leftShoulderX,rightShoulderX,span,offset,reliable,full,guard rows=${_jumpSamples.join(";")}',
+    );
+    _jumpSamples.clear();
+  }
+
+  void _flushBackgroundShadowRows() {
+    if (_backgroundShadowRows.isEmpty) return;
+    if (!_jumpDiagnosticLogs) {
+      debugPrint(
+        '[JumpReplay] us,count,hip,left,right,span,x,width,inferMs,bg,still,guard rows=${_backgroundShadowRows.join(";")}',
+      );
+      _backgroundShadowRows.clear();
+      return;
+    }
+    debugPrint(
+      '[BackgroundShadowFrames] generation=$_frameGeneration '
+      'columns=ts,display,unified,shadow,actualSeq,shadowSeq,enabled,nativeGuard,'
+      'nativeWarning,blocked,matched,discontinuity,bg,hip,left,right,span,'
+      'bodyX,bodyWidth,inferMs,shadowMs,visualBlocked,rawCount,visualMs,visualPolicy '
+      'rows=${_backgroundShadowRows.join(";")}',
+    );
+    _backgroundShadowRows.clear();
+  }
+
+  void _logBackgroundShadowMissing(Duration timestamp) {
+    if (!_jumpDiagnosticLogs || _backgroundShadowFailed) return;
+    final lastMissing = _lastBackgroundShadowMissingAt;
+    if (lastMissing != null &&
+        timestamp >= lastMissing &&
+        timestamp - lastMissing < const Duration(milliseconds: 500)) {
+      return;
+    }
+    _lastBackgroundShadowMissingAt = timestamp;
+    _flushBackgroundShadowRows();
+    debugPrint(
+      '[BackgroundShadowMissing] generation=$_frameGeneration '
+      'ts=${timestamp.inMilliseconds} enabled=$_backgroundShadowCountingEnabled '
+      'display=${_completedActionCount + _activeJumpState.totalJumps} '
+      'unified=${_unifiedCounter.state.totalJumps} '
+      'shadow=${_backgroundShadow.counter.state.totalJumps}',
+    );
+  }
+
+  void _updateWithSceneMotion(
+    CameraPoseFrame frame,
+    JumpPoseSample sample,
+    Duration inferenceTime, {
+    required bool visualBlocked,
+    required Duration visualTime,
+  }) {
+    final clock = Stopwatch()..start();
+    BackgroundShadowFrame? result;
+    if (!_backgroundShadowFailed &&
+        (_actionTitle == '跳绳' || _backgroundShadowEnabled)) {
+      try {
+        final plane = frame.image.planes.first;
+        result = _backgroundShadow.observe(
+          runShadow: _backgroundShadowEnabled,
+          sample: sample,
+          bgra: plane.bytes,
+          width: frame.image.width,
+          height: frame.image.height,
+          bytesPerRow: plane.bytesPerRow,
+        );
+      } catch (error, stack) {
+        _backgroundShadowFailed = true;
+        debugPrint('[SceneMotionError] error=$error stack=$stack');
+      }
+    }
+    clock.stop();
+    if (_actionTitle == '跳绳' && result?.wouldBlock == true) {
+      _alternatingFrames.reset();
+      _visualHops.reset();
+      _unifiedCounter.discardBackgroundMotion();
+    } else {
+      final sequence = _unifiedCounter.sequence;
+      _unifiedCounter.updateWithVisualStillness(
+        sample,
+        visuallyStill: visualBlocked,
+      );
+      if (result != null &&
+          !visualBlocked &&
+          !_visualStillnessFailed &&
+          _actionTitle == '跳绳' &&
+          !_useLegacyJumpCounter &&
+          sequence == _unifiedCounter.sequence) {
+        final accepted = _unifiedCounter.tryVisualHop(sample, _visualHops);
+        if (accepted && kDebugMode) {
+          debugPrint('[VisualHop] ts=${sample.timestamp.inMilliseconds}');
+        }
+      }
+    }
+    if (result == null) return;
+    if (!_jumpDiagnosticLogs) {
+      // Keep one compact replay trace in Debug without running shadow counters.
+      if (kDebugMode && _backgroundShadowCountingEnabled) {
+        _backgroundShadowRows.add(
+          [
+            frame.timestamp.inMicroseconds,
+            _unifiedCounter.state.totalJumps,
+            sample.hipY,
+            sample.leftFootY,
+            sample.rightFootY,
+            sample.bodySpan,
+            sample.bodyCenterX,
+            sample.bodyWidth,
+            inferenceTime.inMilliseconds,
+            result.wouldBlock ? 1 : 0,
+            visualBlocked ? 1 : 0,
+            _motionService.state.guarded ? 1 : 0,
+          ].join(','),
+        );
+        if (_backgroundShadowRows.length >= 6) _flushBackgroundShadowRows();
+      }
+      return;
+    }
+    _lastBackgroundShadowMissingAt = null;
+    try {
+      final actual = _unifiedCounter;
+      final shadow = _backgroundShadow.counter;
+      final motion = _motionService.state;
+      String f(double? value) => value?.toStringAsFixed(6) ?? '-';
+      _backgroundShadowRows.add(
+        [
+          frame.timestamp.inMilliseconds,
+          _completedActionCount + _activeJumpState.totalJumps,
+          actual.state.totalJumps,
+          shadow.state.totalJumps,
+          actual.sequence,
+          shadow.sequence,
+          _backgroundShadowCountingEnabled ? 1 : 0,
+          motion.guarded ? 1 : 0,
+          motion.shouldWarn ? 1 : 0,
+          result.wouldBlock ? 1 : 0,
+          result.backgroundMatched ? 1 : 0,
+          result.trackingDiscontinuity ? 1 : 0,
+          f(result.backgroundOffset),
+          f(sample.hipY),
+          f(sample.leftFootY),
+          f(sample.rightFootY),
+          f(sample.bodySpan),
+          f(sample.bodyCenterX),
+          f(sample.bodyWidth),
+          inferenceTime.inMilliseconds,
+          clock.elapsedMilliseconds,
+          visualBlocked ? 1 : 0,
+          _visualRawCounter.state.totalJumps,
+          visualTime.inMilliseconds,
+          actual.visualStillnessDecision,
+        ].join(','),
+      );
+      if (_backgroundShadowRows.length >= 5) _flushBackgroundShadowRows();
+      final lastDiagnostic = _lastBackgroundShadowDiagnosticAt;
+      final diagnosticDue =
+          lastDiagnostic == null ||
+          frame.timestamp < lastDiagnostic ||
+          frame.timestamp - lastDiagnostic >= const Duration(seconds: 1);
+      final suppressionChanged =
+          (_lastVisualStillnessPolicy == 'suppressing') !=
+          (actual.visualStillnessDecision == 'suppressing');
+      if (diagnosticDue ||
+          _lastBackgroundBlocked != result.wouldBlock ||
+          _lastShadowSequence != shadow.sequence ||
+          _lastShadowCount != shadow.state.totalJumps ||
+          suppressionChanged ||
+          result.trackingDiscontinuity) {
+        _lastBackgroundShadowDiagnosticAt = frame.timestamp;
+        _lastBackgroundBlocked = result.wouldBlock;
+        _lastShadowSequence = shadow.sequence;
+        _lastShadowCount = shadow.state.totalJumps;
+        debugPrint(
+          '[BackgroundShadowDecision] generation=$_frameGeneration '
+          'ts=${frame.timestamp.inMilliseconds} active=${_useLegacyJumpCounter ? "legacy" : "unified"} '
+          'completed=$_completedActionCount '
+          'display=${_completedActionCount + _activeJumpState.totalJumps} '
+          'unified=${actual.state.totalJumps} '
+          'shadow=${shadow.state.totalJumps} enabled=$_backgroundShadowCountingEnabled '
+          'raw=${_visualRawCounter.state.totalJumps} visualBlock=$visualBlocked '
+          'visualPolicy=${actual.visualStillnessDecision} '
+          'visualMs=${visualTime.inMilliseconds} visual={${_visualStillness.diagnostic}} '
+          'nativeGuard=${motion.guarded} nativeWarning=${motion.shouldWarn} '
+          'block=${result.wouldBlock} inferMs=${inferenceTime.inMilliseconds} '
+          'shadowMs=${clock.elapsedMilliseconds} '
+          'tracking={${result.trackerDiagnostic}} '
+          'classifier={${result.classifierDiagnostic}} '
+          'shadowCounter={${shadow.diagnostics}}',
+        );
+      }
+      _lastVisualStillnessPolicy = actual.visualStillnessDecision;
+    } catch (error, stack) {
+      clock.stop();
+      _backgroundShadowFailed = true;
+      _flushBackgroundShadowRows();
+      debugPrint(
+        '[BackgroundShadowError] generation=$_frameGeneration '
+        'ts=${frame.timestamp.inMilliseconds} error=$error stack=$stack',
+      );
+    }
   }
 
   DateTime? _lastPoseDiagnosticAt;
@@ -3188,7 +3929,90 @@ class CameraPoseRecordingSession extends RecordingSession {
     required Duration inferenceLatency,
     required Duration captureAge,
   }) {
-    if (!kDebugMode) return;
+    if (!_jumpDiagnosticLogs) return;
+    final guardDiagnostic =
+        'external=${counter.cameraGuardMode} drift=${counter.isBodyDrifting} '
+        'guarded=${jumpState.isCameraMotionGuarded} '
+        'warning=${jumpState.isCameraShaking}';
+    if (_lastJumpGuardDiagnostic != guardDiagnostic) {
+      _lastJumpGuardDiagnostic = guardDiagnostic;
+      debugPrint(
+        '[JumpGuard] ts=${frameTimestamp.inMilliseconds} '
+        'jumps=${jumpState.totalJumps} $guardDiagnostic '
+        'counter=${_activeExerciseCounter == null ? "jump" : "exercise"}',
+      );
+    }
+    if (_activeExerciseCounter == null) {
+      String f(double? value) => value?.toStringAsFixed(4) ?? '-';
+      final dt = _lastJumpSampleAt == null
+          ? -1
+          : (frameTimestamp - _lastJumpSampleAt!).inMilliseconds;
+      _lastJumpSampleAt = frameTimestamp;
+      _jumpSamples.add(
+        '${frameTimestamp.inMilliseconds},$dt,${jumpState.totalJumps},'
+        '${f(sample?.leftFootY)},${f(sample?.rightFootY)},'
+        '${f(sample?.leftAnkleY)},${f(sample?.rightAnkleY)},'
+        '${f(sample?.leftKneeY)},${f(sample?.rightKneeY)},'
+        '${f(sample?.hipY)},${f(sample?.headY)},${f(sample?.shoulderY)},'
+        '${f(sample?.leftShoulderX)},${f(sample?.rightShoulderX)},'
+        '${f(sample?.bodySpan)},${f(sample?.lowerBodyOffset)},'
+        '${jumpState.isPoseReliable ? 1 : 0},${jumpState.isFullBodyVisible ? 1 : 0},${jumpState.isCameraMotionGuarded ? 1 : 0}',
+      );
+      if (_jumpSamples.length >= 6) _flushJumpSamples();
+      for (final event in counter.candidateTraceSince(
+        _lastLoggedCandidateSequence,
+      )) {
+        debugPrint('[JumpCandidate] seq=${event.$1} ${event.$2}');
+        _lastLoggedCandidateSequence = event.$1;
+      }
+    }
+    // Bound normal output, but retain each count and key guard/calibration
+    // transition. The paired lines use the same capture timestamp.
+    final shouldLogJump =
+        _activeExerciseCounter == null &&
+        _jumpTraceGate.shouldLog(
+          timestamp: frameTimestamp,
+          count: jumpState.totalJumps,
+          eventKey:
+              '${counter.traceEventKey}/${sample == null}/${jumpState.isPoseReliable}/${jumpState.isFullBodyVisible}',
+        );
+    if (shouldLogJump) {
+      if (counter.footCycleSequence != _lastLoggedFootCycleSequence) {
+        debugPrint(
+          '[FootCycle] ts=${frameTimestamp.inMilliseconds} '
+          'seq=${counter.footCycleSequence} ${counter.footCycleDiagnostics}',
+        );
+        _lastLoggedFootCycleSequence = counter.footCycleSequence;
+      }
+      debugPrint(
+        '[JumpDecision] ts=${frameTimestamp.inMilliseconds} '
+        'infer=${inferenceLatency.inMilliseconds} age=${captureAge.inMilliseconds} '
+        'jumps=${jumpState.totalJumps} bpm=${jumpState.currentBpm} suppressed=${_jumpTraceGate.suppressed} sample=${sample == null ? "missing" : "ok"} '
+        'candidateSeq=${counter.candidateSequence} candidate=${counter.candidateDiagnostics} '
+        'fullBody=${jumpState.isFullBodyVisible} reliable=${jumpState.isPoseReliable} '
+        'head=${sample?.headY?.toStringAsFixed(4) ?? "-"} '
+        'shoulder=${sample?.shoulderY?.toStringAsFixed(4) ?? "-"} '
+        'hip=${sample?.hipY?.toStringAsFixed(4) ?? "-"} '
+        'knee=${sample?.kneeY?.toStringAsFixed(4) ?? "-"} '
+        'center=${sample?.centerY.toStringAsFixed(4) ?? "-"} '
+        'span=${sample?.bodySpan.toStringAsFixed(4) ?? "-"} '
+        'offset=${sample?.lowerBodyOffset.toStringAsFixed(4) ?? "-"} '
+        'cx=${sample?.bodyCenterX.toStringAsFixed(4) ?? "-"} '
+        'width=${sample?.bodyWidth.toStringAsFixed(4) ?? "-"} '
+        '${counter.decisionDiagnostics(sample, frameTimestamp)}',
+      );
+      debugPrint(
+        '[AlternatingTrace] ts=${frameTimestamp.inMilliseconds} '
+        'infer=${inferenceLatency.inMilliseconds} age=${captureAge.inMilliseconds} '
+        'jumps=${jumpState.totalJumps} '
+        'feet=${sample?.leftFootY?.toStringAsFixed(3) ?? "-"}/${sample?.rightFootY?.toStringAsFixed(3) ?? "-"} '
+        'ankle=${sample?.leftAnkleY?.toStringAsFixed(3) ?? "-"}/${sample?.rightAnkleY?.toStringAsFixed(3) ?? "-"} '
+        'knee=${sample?.leftKneeY?.toStringAsFixed(3) ?? "-"}/${sample?.rightKneeY?.toStringAsFixed(3) ?? "-"} '
+        'hip=${sample?.hipY?.toStringAsFixed(3) ?? "-"} '
+        'fullBody=${jumpState.isFullBodyVisible} '
+        '${counter.alternatingDiagnostics}',
+      );
+    }
     final now = DateTime.now();
     final countChanged = _lastDiagnosticCount != jumpState.totalJumps;
     final decisionChanged = _lastLoggedDecision != counter.lastDecision;
@@ -3245,6 +4069,9 @@ class CameraPoseRecordingSession extends RecordingSession {
       );
       return;
     }
+    // JumpDecision and AlternatingTrace carry the per-frame count data.
+    // PoseTrace is much longer and overlaps those records.
+    if (_activeExerciseCounter == null && !_verbosePoseLogs) return;
     debugPrint(
       '[PoseTrace] captureTs=${frameTimestamp.inMilliseconds}ms '
       'infer=${inferenceLatency.inMilliseconds}ms '
@@ -3279,6 +4106,26 @@ class CameraPoseRecordingSession extends RecordingSession {
       guarded: motionState.guarded,
       shouldWarn: motionState.shouldWarn,
     );
+    if (motionState.guarded || motionState.shouldWarn) {
+      _alternatingFrames.reset();
+      _visualHops.reset();
+    }
+    _unifiedCounter.setExternalCameraMotion(
+      guarded: motionState.guarded,
+      shouldWarn: motionState.shouldWarn,
+    );
+    if (_backgroundShadowEnabled) {
+      _visualRawCounter.setExternalCameraMotion(
+        guarded: motionState.guarded,
+        shouldWarn: motionState.shouldWarn,
+      );
+    }
+    if (_backgroundShadowEnabled) {
+      _backgroundShadow.setExternalCameraMotion(
+        guarded: motionState.guarded,
+        shouldWarn: motionState.shouldWarn,
+      );
+    }
     for (final counter in [
       _jumpingJackCounter,
       _highKneesCounter,
@@ -3289,7 +4136,7 @@ class CameraPoseRecordingSession extends RecordingSession {
         shouldWarn: motionState.shouldWarn,
       );
     }
-    value = value.copyWith(jumpState: _counter.state);
+    value = value.copyWith(jumpState: _activeJumpState);
   }
 
   InputImage? _inputImageFromCameraImage(CameraImage image) {
@@ -3575,6 +4422,61 @@ class CameraPoseRecordingSession extends RecordingSession {
     );
   }
 
+  PoseOverlayData? _poseOverlayFromPoses(
+    List<Pose> poses,
+    int imageWidth,
+    int imageHeight,
+  ) {
+    if (poses.isEmpty || imageWidth <= 0 || imageHeight <= 0) return null;
+
+    const overlayLandmarks = [
+      PoseLandmarkType.nose,
+      PoseLandmarkType.leftShoulder,
+      PoseLandmarkType.rightShoulder,
+      PoseLandmarkType.leftElbow,
+      PoseLandmarkType.rightElbow,
+      PoseLandmarkType.leftWrist,
+      PoseLandmarkType.rightWrist,
+      PoseLandmarkType.leftHip,
+      PoseLandmarkType.rightHip,
+      PoseLandmarkType.leftKnee,
+      PoseLandmarkType.rightKnee,
+      PoseLandmarkType.leftAnkle,
+      PoseLandmarkType.rightAnkle,
+    ];
+    final source = poses.first.landmarks;
+    final visible = <PoseLandmarkType, Offset>{};
+    for (final type in overlayLandmarks) {
+      final point = source[type];
+      if (point == null ||
+          point.likelihood < 0.45 ||
+          point.x < 0 ||
+          point.x > imageWidth ||
+          point.y < 0 ||
+          point.y > imageHeight) {
+        continue;
+      }
+      visible[type] = Offset(point.x / imageWidth, point.y / imageHeight);
+    }
+    if (visible.length < 3) return null;
+    return PoseOverlayData(landmarks: visible);
+  }
+
+  PoseOverlayData? _smoothPoseOverlay(
+    PoseOverlayData? rawOverlay,
+    Duration timestamp,
+  ) {
+    final smoothedOverlay = _poseOverlaySmoother.update(
+      landmarks: rawOverlay?.landmarks ?? const {},
+      timestamp: timestamp,
+    );
+    if (smoothedOverlay == null) return null;
+    return PoseOverlayData(
+      landmarks: smoothedOverlay.landmarks,
+      opacities: smoothedOverlay.opacities,
+    );
+  }
+
   bool _isVisibleLandmark(
     PoseLandmark? point,
     int imageWidth,
@@ -3664,6 +4566,7 @@ class CameraPoseRecordingSession extends RecordingSession {
     await _backgroundMusicPlayer.dispose();
     await _controller?.dispose();
     await _poseDetector.close();
+    await _baseDetector?.close();
     super.dispose();
   }
 }
@@ -3916,11 +4819,16 @@ class _RecordingPageState extends State<RecordingPage> {
   bool _isCountingActive = false;
   bool _countingGateOpen = false;
   bool _isSwitchingCamera = false;
+  bool _showPoseOverlay = true;
+  bool _poseOverlayChanged = false;
+  static const _poseOverlayPreferenceKey = 'recording_show_pose_overlay';
   bool _isCompletingSession = false;
   bool _isStopHoldActive = false;
   bool _isTransitioningGroup = false;
   bool _isEndingRest = false;
   bool _isExiting = false;
+  bool _isExitConfirmationShowing = false;
+  bool _allowRoutePop = false;
   bool _wasCameraMotionGuarded = false;
   bool _wasCameraShaking = false;
   bool _lastTenCuePlayed = false;
@@ -3968,6 +4876,7 @@ class _RecordingPageState extends State<RecordingPage> {
   @override
   void initState() {
     super.initState();
+    unawaited(_loadPoseOverlayPreference());
     final dailyGoal = _plan.dailyGoalJumps;
     _dailyGoalCuePlayed =
         dailyGoal != null && _plan.todayJumpsBeforeSession >= dailyGoal;
@@ -3977,6 +4886,21 @@ class _RecordingPageState extends State<RecordingPage> {
       unawaited(_preloadTrainingVoiceAssets());
     }
     unawaited(_startPreview());
+  }
+
+  Future<void> _loadPoseOverlayPreference() async {
+    final preferences = await SharedPreferences.getInstance();
+    final show = preferences.getBool(_poseOverlayPreferenceKey) ?? true;
+    if (!mounted || _poseOverlayChanged) return;
+    setState(() => _showPoseOverlay = show);
+  }
+
+  Future<void> _togglePoseOverlay() async {
+    _poseOverlayChanged = true;
+    final show = !_showPoseOverlay;
+    setState(() => _showPoseOverlay = show);
+    final preferences = await SharedPreferences.getInstance();
+    await preferences.setBool(_poseOverlayPreferenceKey, show);
   }
 
   @override
@@ -4054,6 +4978,7 @@ class _RecordingPageState extends State<RecordingPage> {
       if (asset != null) {
         await _playCriticalVoiceSequence([asset]);
       }
+      if (!_isCurrentFlow(generation)) return;
       final elapsed = DateTime.now().difference(startedAt);
       final delay = const Duration(seconds: 1) - elapsed;
       if (delay > Duration.zero) {
@@ -4306,8 +5231,8 @@ class _RecordingPageState extends State<RecordingPage> {
     if (_isCountingActive &&
         !_isStopHoldActive &&
         !_isCompletingSession &&
-        isMotionGuarded &&
-        !_wasCameraMotionGuarded) {
+        ((isMotionGuarded && !_wasCameraMotionGuarded) ||
+            (isShaking && !_wasCameraShaking))) {
       final now = DateTime.now();
       final warningCooldownPassed =
           _lastStabilityWarningAt == null ||
@@ -4413,40 +5338,54 @@ class _RecordingPageState extends State<RecordingPage> {
   }
 
   Future<bool> _confirmExit() async {
-    if (_isExiting) return false;
-    final shouldExit = await showDialog<bool>(
-      context: context,
-      builder: (context) {
-        return AlertDialog(
-          title: Text(appLocalized(context, '退出跳绳')),
-          content: Text(appLocalized(context, '确定要退出当前录制吗？')),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(context).pop(false),
-              child: Text(appLocalized(context, '取消')),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.of(context).pop(true),
-              child: Text(appLocalized(context, '退出')),
-            ),
-          ],
-        );
-      },
-    );
-    if (shouldExit == true && mounted) {
-      _isExiting = true;
-      _flowGeneration += 1;
-      _bodyDetectionTimer?.cancel();
-      _countdownTimer?.cancel();
-      _restTimer?.cancel();
-      await _recordingSession.stop();
-      if (mounted) {
-        Navigator.of(context).pop();
+    if (_isExiting || _isExitConfirmationShowing) return false;
+    _isExitConfirmationShowing = true;
+    try {
+      final shouldExit = await showDialog<bool>(
+        context: context,
+        barrierDismissible: false,
+        builder: (context) {
+          return AlertDialog(
+            title: Text(appLocalized(context, '退出跳绳')),
+            content: Text(appLocalized(context, '确定要退出当前录制吗？')),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(context).pop(false),
+                child: Text(appLocalized(context, '取消')),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.of(context).pop(true),
+                child: Text(appLocalized(context, '退出')),
+              ),
+            ],
+          );
+        },
+      );
+      if (shouldExit == true && mounted) {
+        setState(() => _isExiting = true);
+        _flowGeneration += 1;
+        _bodyDetectionTimer?.cancel();
+        _countdownTimer?.cancel();
+        _restTimer?.cancel();
+        unawaited(_stopRecordingSessionForExit());
+        if (mounted) {
+          setState(() => _allowRoutePop = true);
+          await WidgetsBinding.instance.endOfFrame;
+          if (mounted) Navigator.of(context).pop();
+        }
       }
-    } else {
-      _isExiting = false;
+    } finally {
+      _isExitConfirmationShowing = false;
     }
     return false;
+  }
+
+  Future<void> _stopRecordingSessionForExit() async {
+    try {
+      await _recordingSession.stop();
+    } catch (error) {
+      debugPrint('[RecordingExit] Session stop failed: $error');
+    }
   }
 
   Future<void> _stopAndOpenSummary(RecordingSessionState state) async {
@@ -4727,7 +5666,7 @@ class _RecordingPageState extends State<RecordingPage> {
     final bottomInset = MediaQuery.paddingOf(context).bottom;
 
     return PopScope(
-      canPop: false,
+      canPop: _allowRoutePop,
       onPopInvokedWithResult: (didPop, _) {
         if (!didPop) {
           unawaited(_confirmExit());
@@ -4785,7 +5724,9 @@ class _RecordingPageState extends State<RecordingPage> {
                                 end: Alignment.bottomRight,
                               ),
                             ),
-                            child: _recordingSession.buildPreview(),
+                            child: _recordingSession.buildPreview(
+                              showPoseOverlay: _showPoseOverlay,
+                            ),
                           ),
                         ),
                         Positioned.fill(
@@ -4800,10 +5741,26 @@ class _RecordingPageState extends State<RecordingPage> {
                           child: Row(
                             mainAxisAlignment: MainAxisAlignment.spaceBetween,
                             children: [
-                              RecordingIconButton(
-                                key: const Key('camera-switch-button'),
-                                icon: Icons.cameraswitch_rounded,
-                                onPressed: _switchCamera,
+                              Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  RecordingIconButton(
+                                    key: const Key('camera-switch-button'),
+                                    icon: Icons.cameraswitch_rounded,
+                                    tooltip: '切换摄像头',
+                                    onPressed: _switchCamera,
+                                  ),
+                                  const SizedBox(width: 8),
+                                  RecordingIconButton(
+                                    key: const Key('pose-overlay-toggle'),
+                                    icon: Icons.accessibility_new_rounded,
+                                    tooltip: _showPoseOverlay
+                                        ? '隐藏人体描线'
+                                        : '显示人体描线',
+                                    showSlash: !_showPoseOverlay,
+                                    onPressed: _togglePoseOverlay,
+                                  ),
+                                ],
                               ),
                               RecordingBadge(status: recordingState.status),
                             ],
@@ -5034,7 +5991,14 @@ class _RecordingPageState extends State<RecordingPage> {
                                         style: TextStyle(
                                           color: Colors.white,
                                           fontSize: 22,
-                                          fontWeight: FontWeight.w800,
+                                          fontWeight: FontWeight.w700,
+                                          fontFamily: Platform.isIOS
+                                              ? 'PingFang SC'
+                                              : null,
+                                          fontFamilyFallback: const [
+                                            'PingFang TC',
+                                            'Noto Sans CJK SC',
+                                          ],
                                         ),
                                       ),
                                     ],
@@ -5071,10 +6035,9 @@ class _RecordingPageState extends State<RecordingPage> {
                             key: const ValueKey('recording-dashboard-layer'),
                             left: 16,
                             right: 16,
-                            bottom: 4 + bottomInset,
+                            bottom: math.max(0, bottomInset - 8),
                             child: RecordingDashboard(
                               key: const ValueKey('recording-dashboard'),
-                              bottomInset: 0,
                               state: recordingState,
                               onStop: () => _stopAndOpenSummary(recordingState),
                               onStopHoldChanged: (isHolding) {
@@ -5170,27 +6133,65 @@ class ActionAnnouncementOverlay extends StatelessWidget {
 class RecordingIconButton extends StatelessWidget {
   const RecordingIconButton({
     required this.icon,
+    required this.tooltip,
     required this.onPressed,
+    this.showSlash = false,
     super.key,
   });
 
   final IconData icon;
-  final Future<void> Function() onPressed;
+  final String tooltip;
+  final VoidCallback onPressed;
+  final bool showSlash;
 
   @override
   Widget build(BuildContext context) {
     return IconButton(
       onPressed: onPressed,
-      tooltip: appLocalized(context, '切换摄像头'),
+      tooltip: appLocalized(context, tooltip),
       style: IconButton.styleFrom(
         backgroundColor: Colors.black.withValues(alpha: 0.36),
         foregroundColor: Colors.white,
         fixedSize: const Size(48, 48),
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
       ),
-      icon: Icon(icon, size: 22),
+      icon: showSlash
+          ? SizedBox(
+              width: 24,
+              height: 24,
+              child: Stack(
+                alignment: Alignment.center,
+                fit: StackFit.expand,
+                children: [
+                  Icon(icon, size: 22),
+                  const CustomPaint(painter: _IconSlashPainter()),
+                ],
+              ),
+            )
+          : Icon(icon, size: 22),
     );
   }
+}
+
+class _IconSlashPainter extends CustomPainter {
+  const _IconSlashPainter();
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final start = Offset(size.width * 0.12, size.height * 0.12);
+    final end = Offset(size.width * 0.88, size.height * 0.88);
+    canvas.drawLine(
+      start,
+      end,
+      Paint()
+        ..color = Colors.white
+        ..strokeWidth = 2.4
+        ..strokeCap = StrokeCap.round,
+    );
+  }
+
+  @override
+  bool shouldRepaint(covariant _IconSlashPainter oldDelegate) => false;
 }
 
 class RecordingBadge extends StatelessWidget {
@@ -5325,6 +6326,177 @@ class Reticle extends StatelessWidget {
       ),
     );
   }
+}
+
+class PoseOverlayLayer extends StatelessWidget {
+  const PoseOverlayLayer({
+    required this.show,
+    required this.poseOverlay,
+    required this.mirrorX,
+    super.key,
+  });
+
+  final bool show;
+  final PoseOverlayData? poseOverlay;
+  final bool mirrorX;
+
+  @override
+  Widget build(BuildContext context) {
+    final overlay = poseOverlay;
+    if (!show || overlay == null) return const SizedBox.shrink();
+    return IgnorePointer(
+      child: CustomPaint(
+        key: const Key('pose-overlay-paint'),
+        painter: PoseOverlayPainter(poseOverlay: overlay, mirrorX: mirrorX),
+      ),
+    );
+  }
+}
+
+class PoseOverlayPainter extends CustomPainter {
+  const PoseOverlayPainter({required this.poseOverlay, required this.mirrorX});
+
+  final PoseOverlayData poseOverlay;
+  final bool mirrorX;
+
+  static const _connections = <List<PoseLandmarkType>>[
+    [PoseLandmarkType.leftShoulder, PoseLandmarkType.rightShoulder],
+    [PoseLandmarkType.leftShoulder, PoseLandmarkType.leftElbow],
+    [PoseLandmarkType.leftElbow, PoseLandmarkType.leftWrist],
+    [PoseLandmarkType.rightShoulder, PoseLandmarkType.rightElbow],
+    [PoseLandmarkType.rightElbow, PoseLandmarkType.rightWrist],
+    [PoseLandmarkType.leftShoulder, PoseLandmarkType.leftHip],
+    [PoseLandmarkType.rightShoulder, PoseLandmarkType.rightHip],
+    [PoseLandmarkType.leftHip, PoseLandmarkType.rightHip],
+    [PoseLandmarkType.leftHip, PoseLandmarkType.leftKnee],
+    [PoseLandmarkType.leftKnee, PoseLandmarkType.leftAnkle],
+    [PoseLandmarkType.rightHip, PoseLandmarkType.rightKnee],
+    [PoseLandmarkType.rightKnee, PoseLandmarkType.rightAnkle],
+  ];
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    Offset? screenPoint(PoseLandmarkType type) {
+      final normalized = poseOverlay.landmarks[type];
+      if (normalized == null) return null;
+      final x = mirrorX ? 1 - normalized.dx : normalized.dx;
+      return Offset(x * size.width, normalized.dy * size.height);
+    }
+
+    final glowPaint = Paint()
+      ..color = const Color(0x554fff00)
+      ..strokeWidth = 6
+      ..strokeCap = StrokeCap.round
+      ..isAntiAlias = true;
+    final linePaint = Paint()
+      ..color = const Color(0xffb6ff36)
+      ..strokeWidth = 2.8
+      ..strokeCap = StrokeCap.round
+      ..isAntiAlias = true;
+
+    void drawSegment(Offset start, Offset end, {double opacity = 1}) {
+      final visibleOpacity = opacity.clamp(0.0, 1.0).toDouble();
+      glowPaint.color = const Color(
+        0x554fff00,
+      ).withValues(alpha: (0x55 / 255) * visibleOpacity);
+      linePaint.color = const Color(
+        0xffb6ff36,
+      ).withValues(alpha: visibleOpacity);
+      canvas.drawLine(start, end, glowPaint);
+      canvas.drawLine(start, end, linePaint);
+    }
+
+    for (final connection in _connections) {
+      final start = screenPoint(connection[0]);
+      final end = screenPoint(connection[1]);
+      if (start != null && end != null) {
+        drawSegment(
+          start,
+          end,
+          opacity: math
+              .min(
+                poseOverlay.opacityFor(connection[0]),
+                poseOverlay.opacityFor(connection[1]),
+              )
+              .toDouble(),
+        );
+      }
+    }
+
+    final nose = screenPoint(PoseLandmarkType.nose);
+    final leftShoulder = screenPoint(PoseLandmarkType.leftShoulder);
+    final rightShoulder = screenPoint(PoseLandmarkType.rightShoulder);
+    if (nose != null && leftShoulder != null && rightShoulder != null) {
+      drawSegment(
+        nose,
+        Offset(
+          (leftShoulder.dx + rightShoulder.dx) / 2,
+          (leftShoulder.dy + rightShoulder.dy) / 2,
+        ),
+        opacity: math
+            .min(
+              poseOverlay.opacityFor(PoseLandmarkType.nose),
+              math.min(
+                poseOverlay.opacityFor(PoseLandmarkType.leftShoulder),
+                poseOverlay.opacityFor(PoseLandmarkType.rightShoulder),
+              ),
+            )
+            .toDouble(),
+      );
+    } else if (nose != null && leftShoulder != null) {
+      drawSegment(
+        nose,
+        leftShoulder,
+        opacity: math
+            .min(
+              poseOverlay.opacityFor(PoseLandmarkType.nose),
+              poseOverlay.opacityFor(PoseLandmarkType.leftShoulder),
+            )
+            .toDouble(),
+      );
+    } else if (nose != null && rightShoulder != null) {
+      drawSegment(
+        nose,
+        rightShoulder,
+        opacity: math
+            .min(
+              poseOverlay.opacityFor(PoseLandmarkType.nose),
+              poseOverlay.opacityFor(PoseLandmarkType.rightShoulder),
+            )
+            .toDouble(),
+      );
+    }
+
+    final outerDotPaint = Paint()
+      ..color = const Color(0xff222820)
+      ..style = PaintingStyle.fill
+      ..isAntiAlias = true;
+    final borderPaint = Paint()
+      ..color = const Color(0xffd8e2d0)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 1.2
+      ..isAntiAlias = true;
+    final innerDotPaint = Paint()
+      ..color = const Color(0xfff6fff0)
+      ..style = PaintingStyle.fill
+      ..isAntiAlias = true;
+
+    for (final type in poseOverlay.landmarks.keys) {
+      final point = screenPoint(type);
+      if (point == null) continue;
+      final opacity = poseOverlay.opacityFor(type).clamp(0.0, 1.0).toDouble();
+      outerDotPaint.color = const Color(0xff222820).withValues(alpha: opacity);
+      borderPaint.color = const Color(0xffd8e2d0).withValues(alpha: opacity);
+      innerDotPaint.color = const Color(0xfff6fff0).withValues(alpha: opacity);
+      canvas.drawCircle(point, 4.5, outerDotPaint);
+      canvas.drawCircle(point, 4.5, borderPaint);
+      canvas.drawCircle(point, 2.2, innerDotPaint);
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant PoseOverlayPainter oldDelegate) =>
+      oldDelegate.poseOverlay != poseOverlay || oldDelegate.mirrorX != mirrorX;
 }
 
 class HumanGuidePainter extends CustomPainter {
@@ -5662,14 +6834,12 @@ class ReticlePainter extends CustomPainter {
 
 class RecordingDashboard extends StatefulWidget {
   const RecordingDashboard({
-    required this.bottomInset,
     required this.state,
     required this.onStop,
     required this.onStopHoldChanged,
     super.key,
   });
 
-  final double bottomInset;
   final RecordingSessionState state;
   final Future<void> Function() onStop;
   final ValueChanged<bool> onStopHoldChanged;
@@ -5682,16 +6852,13 @@ class _RecordingDashboardState extends State<RecordingDashboard>
     with SingleTickerProviderStateMixin {
   late final AnimationController _countScaleController = AnimationController(
     vsync: this,
-    duration: const Duration(milliseconds: 180),
+    value: 1,
+    duration: const Duration(milliseconds: 110),
   );
-  late final Animation<double> _countScale = Tween<double>(begin: 1, end: 1.16)
+  late final Animation<double> _countScale = Tween<double>(begin: 1.14, end: 1)
       .animate(
-        CurvedAnimation(
-          parent: _countScaleController,
-          curve: Curves.easeOutBack,
-        ),
+        CurvedAnimation(parent: _countScaleController, curve: Curves.easeOut),
       );
-
   @override
   void didUpdateWidget(covariant RecordingDashboard oldWidget) {
     super.didUpdateWidget(oldWidget);
@@ -5713,7 +6880,7 @@ class _RecordingDashboardState extends State<RecordingDashboard>
     final jumpState = state.jumpState;
 
     return Container(
-      padding: EdgeInsets.fromLTRB(16, 14, 16, 14 + widget.bottomInset),
+      padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
       decoration: BoxDecoration(
         color: Colors.white.withValues(alpha: 0.92),
         borderRadius: BorderRadius.circular(20),
@@ -5733,13 +6900,15 @@ class _RecordingDashboardState extends State<RecordingDashboard>
             crossAxisAlignment: CrossAxisAlignment.center,
             children: [
               Expanded(
-                child: ScaleTransition(
-                  scale: _countScale,
-                  child: RecordingMetric(
-                    icon: Icons.looks_one_rounded,
-                    label: '次数',
-                    value: jumpState.totalJumps.toString(),
-                    unit: '次',
+                child: RepaintBoundary(
+                  child: ScaleTransition(
+                    scale: _countScale,
+                    child: RecordingMetric(
+                      icon: Icons.looks_one_rounded,
+                      label: '次数',
+                      value: jumpState.totalJumps.toString(),
+                      unit: '次',
+                    ),
                   ),
                 ),
               ),
@@ -5778,29 +6947,9 @@ class _RecordingDashboardState extends State<RecordingDashboard>
               ),
             ],
           ),
-          const SizedBox(height: 10),
-          Align(
-            alignment: Alignment.centerLeft,
-            child: Text(
-              appLocalized(context, _statusText(state)),
-              style: TextStyle(
-                color: jumpState.isPoseReliable
-                    ? AppColors.muted
-                    : AppColors.danger,
-                fontSize: 12,
-                fontWeight: FontWeight.w600,
-              ),
-            ),
-          ),
         ],
       ),
     );
-  }
-
-  String _statusText(RecordingSessionState state) {
-    if (state.status == RecordingStatus.finished) return '已保存';
-    if (state.status == RecordingStatus.failed) return '录制失败';
-    return state.jumpState.isPoseReliable ? '姿态稳定' : '请保持全身入镜';
   }
 }
 
@@ -11764,15 +12913,16 @@ class ProBadge extends StatelessWidget {
 }
 
 class SectionTitle extends StatelessWidget {
-  const SectionTitle(this.text, {super.key});
+  const SectionTitle(this.text, {this.size = 24, super.key});
 
   final String text;
+  final double size;
 
   @override
   Widget build(BuildContext context) {
     return Text(
       appLocalized(context, text),
-      style: const BodyTitleStyle(size: 24, height: 1.33),
+      style: BodyTitleStyle(size: size, height: 1.33),
     );
   }
 }

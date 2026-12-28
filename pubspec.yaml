@@ -66,6 +66,10 @@ dev_dependencies:
 dependency_overrides:
   camera_avfoundation:
     path: third_party/camera_avfoundation
+  google_mlkit_commons:
+    path: third_party/google_mlkit_commons
+  google_mlkit_pose_detection:
+    path: third_party/google_mlkit_pose_detection
 
 # For information on the generic Dart part of this file, see the
 # following page: https://dart.dev/tools/pub/pubspec
